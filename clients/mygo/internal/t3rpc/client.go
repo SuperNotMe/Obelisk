@@ -36,6 +36,7 @@ type ClientOptions struct {
 	HTTPClient   *http.Client
 	DialOptions  *websocket.DialOptions
 	OnRawFrame   func(direction string, payload []byte)
+	Now          func() time.Time
 }
 
 func (o ClientOptions) withDefaults() ClientOptions {
@@ -80,16 +81,56 @@ type Client struct {
 }
 
 // Dial authenticates with the T3 Code server, mints a WebSocket ticket, and opens /ws.
+// When auth.DPoPKey is set, auth.AccessToken must already be populated (exchanged via AuthClient.ExchangePairing).
 func Dial(ctx context.Context, auth AuthConfig, opts ClientOptions) (*Client, error) {
-	bearer := auth.BearerToken
-	if bearer == "" {
-		tokenResp, err := ExchangeToken(ctx, opts.HTTPClient, auth.BaseURL, auth.Credential, auth.ClientLabel)
+	opts = opts.withDefaults()
+	authClient := AuthClient{
+		HTTP:    opts.HTTPClient,
+		BaseURL: auth.BaseURL,
+		Key:     auth.DPoPKey,
+		Now:     opts.Now,
+	}
+
+	if auth.DPoPKey != nil {
+		if auth.AccessToken == "" {
+			return nil, errors.New("t3rpc: DPoP dial requires AccessToken")
+		}
+		ticketResp, err := authClient.IssueTicket(ctx, auth.AccessToken)
 		if err != nil {
 			return nil, err
 		}
-		bearer = tokenResp.AccessToken
+		wsURL, err := BuildWebSocketURL(auth.BaseURL, ticketResp.Ticket)
+		if err != nil {
+			return nil, err
+		}
+		upgradeProof, err := authClient.SignUpgradeProof(ticketResp.Ticket)
+		if err != nil {
+			return nil, err
+		}
+		dpopOpts := opts
+		var dialOpts websocket.DialOptions
+		if opts.DialOptions != nil {
+			dialOpts = *opts.DialOptions
+		}
+		headers := dialOpts.HTTPHeader.Clone()
+		if headers == nil {
+			headers = make(http.Header, 1)
+		}
+		headers.Set("DPoP", upgradeProof)
+		dialOpts.HTTPHeader = headers
+		dpopOpts.DialOptions = &dialOpts
+		return DialURL(ctx, wsURL, dpopOpts)
 	}
-	ticketResp, err := IssueWebSocketTicket(ctx, opts.HTTPClient, auth.BaseURL, bearer)
+
+	bearer := auth.BearerToken
+	if bearer == "" {
+		tokenRes, err := authClient.ExchangePairing(ctx, auth.Credential, auth.ClientLabel)
+		if err != nil {
+			return nil, err
+		}
+		bearer = tokenRes.AccessToken
+	}
+	ticketResp, err := authClient.IssueTicket(ctx, bearer)
 	if err != nil {
 		return nil, err
 	}
@@ -114,8 +155,16 @@ func DialURL(ctx context.Context, wsURL string, opts ClientOptions) (*Client, er
 		dialOpts.HTTPClient = opts.HTTPClient
 	}
 
-	conn, _, err := websocket.Dial(ctx, wsURL, dialOpts)
+	conn, resp, err := websocket.Dial(ctx, wsURL, dialOpts)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			var body []byte
+			if resp.Body != nil {
+				body, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				_ = resp.Body.Close()
+			}
+			return nil, parseAuthError("/ws", resp.StatusCode, body)
+		}
 		return nil, fmt.Errorf("dial websocket: %w", err)
 	}
 	conn.SetReadLimit(opts.ReadLimit)

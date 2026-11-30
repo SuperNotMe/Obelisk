@@ -13,14 +13,17 @@ import (
 	"strings"
 	"time"
 
+	"obelisk/clients/mygo/internal/creds"
 	"obelisk/clients/mygo/internal/t3rpc"
 )
 
 func main() {
 	var (
 		baseURL      = flag.String("url", "", "T3 Code server base URL, e.g. http://127.0.0.1:13773")
+		pairingURL   = flag.String("pairing-url", "", "Pairing URL from `t3 pair` (enables DPoP flow; defaults to T3_PAIRING_URL)")
 		credential   = flag.String("token", "", "Bootstrap/dev auth credential (defaults to T3CODE_DEV_AUTH_TOKEN)")
 		bearerToken  = flag.String("bearer", "", "Pre-exchanged Bearer token (defaults to T3CODE_BEARER_TOKEN)")
+		testRenew    = flag.Bool("test-renew", true, "When using -pairing-url, also test /oauth/token DPoP renewal")
 		timeout      = flag.Duration("timeout", 60*time.Second, "Overall smoke test timeout")
 		pingInterval = flag.Duration("ping-interval", t3rpc.DefaultPingInterval, "Client Ping interval")
 		traceFrames  = flag.Bool("trace-frames", false, "Log inbound/outbound RPC frame tags")
@@ -30,19 +33,9 @@ func main() {
 	)
 	flag.Parse()
 
-	if strings.TrimSpace(*baseURL) == "" {
-		log.Fatal("missing required -url flag")
-	}
-	cred := strings.TrimSpace(*credential)
-	if cred == "" {
-		cred = strings.TrimSpace(os.Getenv("T3CODE_DEV_AUTH_TOKEN"))
-	}
-	bearer := strings.TrimSpace(*bearerToken)
-	if bearer == "" {
-		bearer = strings.TrimSpace(os.Getenv("T3CODE_BEARER_TOKEN"))
-	}
-	if cred == "" && bearer == "" {
-		log.Fatal("missing credential: provide -token / T3CODE_DEV_AUTH_TOKEN or -bearer / T3CODE_BEARER_TOKEN")
+	pairRaw := strings.TrimSpace(*pairingURL)
+	if pairRaw == "" {
+		pairRaw = strings.TrimSpace(os.Getenv("T3_PAIRING_URL"))
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -66,13 +59,97 @@ func main() {
 		}
 	}
 
-	fmt.Printf("1. Dialing %s...\n", *baseURL)
-	client, err := t3rpc.Dial(ctx, t3rpc.AuthConfig{
-		BaseURL:     *baseURL,
-		Credential:  cred,
-		BearerToken: bearer,
-		ClientLabel: "t3smoke-go",
-	}, opts)
+	var (
+		targetURL string
+		authCfg   t3rpc.AuthConfig
+		dpopKey   *t3rpc.DPoPKey
+		dpopToken t3rpc.TokenResult
+	)
+
+	if pairRaw != "" {
+		parsed, err := t3rpc.ParsePairingURL(pairRaw)
+		if err != nil {
+			log.Fatalf("parse -pairing-url failed: %v", err)
+		}
+		targetURL = parsed.BaseURL
+		if strings.TrimSpace(*baseURL) != "" {
+			targetURL = strings.TrimSpace(*baseURL)
+		}
+		dpopKey, err = t3rpc.GenerateDPoPKey()
+		if err != nil {
+			log.Fatalf("generate DPoP key failed: %v", err)
+		}
+		fmt.Printf("0. Exchanging pairing link with DPoP against %s...\n", targetURL)
+		authClient := t3rpc.AuthClient{BaseURL: targetURL, Key: dpopKey}
+		dpopToken, err = authClient.ExchangePairing(ctx, parsed.Credential, "t3smoke-go-dpop")
+		if err != nil {
+			log.Fatalf("DPoP pairing exchange failed: %v", err)
+		}
+		fmt.Printf("   DPoP token issued: tokenType=%s renewable=%v expiresIn=%ds expiresAt=%s\n",
+			dpopToken.TokenType,
+			dpopToken.Renewable,
+			dpopToken.ExpiresIn,
+			dpopToken.ExpiresAt.Format(time.RFC3339),
+		)
+		if credFile := strings.TrimSpace(os.Getenv(creds.EnvCredFile)); credFile != "" {
+			jwkBytes, err := dpopKey.MarshalJWK()
+			if err != nil {
+				log.Fatalf("marshal DPoP JWK failed: %v", err)
+			}
+			store := creds.NewDefaultStore()
+			if err := store.Save(creds.Credentials{
+				BaseURL:     targetURL,
+				AccessToken: dpopToken.AccessToken,
+				ExpiresAt:   dpopToken.ExpiresAt,
+				Renewable:   dpopToken.Renewable,
+				DPoPKeyJWK:  jwkBytes,
+			}); err != nil {
+				log.Fatalf("save credentials failed: %v", err)
+			}
+			loaded, err := store.Load()
+			if err != nil {
+				log.Fatalf("reload credentials failed: %v", err)
+			}
+			reloadedKey, err := t3rpc.ParseDPoPKeyJWK(loaded.DPoPKeyJWK)
+			if err != nil {
+				log.Fatalf("parse reloaded DPoP JWK failed: %v", err)
+			}
+			dpopKey = reloadedKey
+			dpopToken.AccessToken = loaded.AccessToken
+			fmt.Printf("   credentials persisted & reloaded via %s (renewable=%v)\n", creds.EnvCredFile, loaded.Renewable)
+		}
+		authCfg = t3rpc.AuthConfig{
+			BaseURL:     targetURL,
+			AccessToken: dpopToken.AccessToken,
+			DPoPKey:     dpopKey,
+			ClientLabel: "t3smoke-go-dpop",
+		}
+	} else {
+		targetURL = strings.TrimSpace(*baseURL)
+		if targetURL == "" {
+			log.Fatal("missing required -url flag (or -pairing-url)")
+		}
+		cred := strings.TrimSpace(*credential)
+		if cred == "" {
+			cred = strings.TrimSpace(os.Getenv("T3CODE_DEV_AUTH_TOKEN"))
+		}
+		bearer := strings.TrimSpace(*bearerToken)
+		if bearer == "" {
+			bearer = strings.TrimSpace(os.Getenv("T3CODE_BEARER_TOKEN"))
+		}
+		if cred == "" && bearer == "" {
+			log.Fatal("missing credential: provide -pairing-url, -token / T3CODE_DEV_AUTH_TOKEN, or -bearer / T3CODE_BEARER_TOKEN")
+		}
+		authCfg = t3rpc.AuthConfig{
+			BaseURL:     targetURL,
+			Credential:  cred,
+			BearerToken: bearer,
+			ClientLabel: "t3smoke-go",
+		}
+	}
+
+	fmt.Printf("1. Dialing %s...\n", targetURL)
+	client, err := t3rpc.Dial(ctx, authCfg, opts)
 	if err != nil {
 		log.Fatalf("dial failed: %v", err)
 	}
@@ -150,7 +227,7 @@ func main() {
 	threadID := "smoke-thread-" + randHex(6)
 	fmt.Printf("3. Creating thread %s with provider=%s model=%s...\n", threadID, *providerID, *approvalMod)
 	createRes, err := client.DispatchCommand(ctx, t3rpc.ThreadCreateCommand{
-		Type:           "thread.create",
+		Type:           t3rpc.CommandThreadCreate,
 		CreatedBy:      "user",
 		CreationSource: "web",
 		CommandID:      "cmd-" + randHex(8),
@@ -185,7 +262,7 @@ func main() {
 	}
 
 	msgRes, err := client.DispatchCommand(ctx, t3rpc.MessageDispatchCommand{
-		Type:           "message.dispatch",
+		Type:           t3rpc.CommandMessageDispatch,
 		CreatedBy:      "user",
 		CreationSource: "web",
 		CommandID:      "cmd-" + randHex(8),
@@ -193,7 +270,8 @@ func main() {
 		MessageID:      "msg-" + randHex(8),
 		Text:           "Run approval smoke scenario.",
 		Attachments:    []json.RawMessage{},
-		DispatchMode:   t3rpc.MessageDispatchMode{Type: "start_immediately"},
+		DeliveryIntent: t3rpc.DeliveryIntentAuto,
+		DispatchMode:   t3rpc.MessageDispatchMode{Type: t3rpc.DispatchModeStartImmediately},
 	})
 	if err != nil {
 		log.Fatalf("message.dispatch (approval) failed: %v", err)
@@ -211,32 +289,33 @@ func main() {
 		firstRunID, firstRunStatus, len(respondedRequests))
 	printEventSummary("   event types (turn 1)", eventCounts)
 
-	fmt.Printf("6. Testing run.interrupt with model=%s...\n", *interruptMod)
+	fmt.Printf("6. Testing thread.stop with model=%s...\n", *interruptMod)
 	interruptMsgRes, err := client.DispatchCommand(ctx, t3rpc.MessageDispatchCommand{
-		Type:           "message.dispatch",
+		Type:           t3rpc.CommandMessageDispatch,
 		CreatedBy:      "user",
 		CreationSource: "web",
 		CommandID:      "cmd-" + randHex(8),
 		ThreadID:       threadID,
 		MessageID:      "msg-" + randHex(8),
-		Text:           "Run long streaming scenario for interrupt test.",
+		Text:           "Run long streaming scenario for stop test.",
 		Attachments:    []json.RawMessage{},
 		ModelSelection: &t3rpc.ModelSelection{
 			InstanceID: *providerID,
 			Model:      *interruptMod,
 		},
-		DispatchMode: t3rpc.MessageDispatchMode{Type: "start_immediately"},
+		DeliveryIntent: t3rpc.DeliveryIntentAuto,
+		DispatchMode:   t3rpc.MessageDispatchMode{Type: t3rpc.DispatchModeStartImmediately},
 	})
 	if err != nil {
-		log.Fatalf("message.dispatch (interrupt) failed: %v", err)
+		log.Fatalf("message.dispatch (stop) failed: %v", err)
 	}
-	fmt.Printf("   message.dispatch (interrupt turn) ok: sequence=%d\n", interruptMsgRes.Sequence)
+	fmt.Printf("   message.dispatch (stop turn) ok: sequence=%d\n", interruptMsgRes.Sequence)
 
 	secondRunID, secondRunStatus, err := driveInterruptTurn(ctx, client, threadStream, threadID, firstRunID, eventCounts)
 	if err != nil {
-		log.Fatalf("interrupt turn failed: %v", err)
+		log.Fatalf("stop turn failed: %v", err)
 	}
-	fmt.Printf("   interrupt turn finished: runId=%s status=%s\n", secondRunID, secondRunStatus)
+	fmt.Printf("   stop turn finished: runId=%s status=%s\n", secondRunID, secondRunStatus)
 	printEventSummary("   event types (cumulative)", eventCounts)
 
 	if err := threadStream.Close(); err != nil {
@@ -247,6 +326,40 @@ func main() {
 	}
 	if err := configStream.Close(); err != nil {
 		log.Printf("configStream.Close warning: %v", err)
+	}
+
+	if dpopKey != nil && *testRenew {
+		fmt.Println("6b. Testing DPoP access token renewal...")
+		if !dpopToken.Renewable {
+			log.Fatalf("DPoP token is not renewable (missing rnw: 1); use a `t3 pair` link, not the startup bootstrap link")
+		}
+		renewed, err := (t3rpc.AuthClient{BaseURL: targetURL, Key: dpopKey}).Renew(ctx, dpopToken.AccessToken)
+		if err != nil {
+			log.Fatalf("DPoP renewal failed: %v", err)
+		}
+		changed := renewed.AccessToken != dpopToken.AccessToken
+		fmt.Printf("   DPoP renewal ok: tokenType=%s renewable=%v expiresIn=%ds expiresAt=%s rotated=%v\n",
+			renewed.TokenType,
+			renewed.Renewable,
+			renewed.ExpiresIn,
+			renewed.ExpiresAt.Format(time.RFC3339),
+			changed,
+		)
+		renewedClient, err := t3rpc.Dial(ctx, t3rpc.AuthConfig{
+			BaseURL:     targetURL,
+			AccessToken: renewed.AccessToken,
+			DPoPKey:     dpopKey,
+			ClientLabel: "t3smoke-go-dpop-renewed",
+		}, opts)
+		if err != nil {
+			log.Fatalf("dial with renewed DPoP token failed: %v", err)
+		}
+		renewedProbe, err := renewedClient.Probe(ctx)
+		_ = renewedClient.Close()
+		if err != nil {
+			log.Fatalf("probe with renewed DPoP token failed: %v", err)
+		}
+		fmt.Printf("   renewed DPoP connection server.probe ok: serverTime=%s\n", renewedProbe.ServerTime)
 	}
 }
 
@@ -362,7 +475,7 @@ func driveApprovalTurn(
 			if req.Status == "pending" && !responded[req.ID] {
 				fmt.Printf("   runtime request received: id=%s kind=%s -> responding accept\n", req.ID, req.Kind)
 				res, err := client.DispatchCommand(turnCtx, t3rpc.RuntimeRequestRespondCommand{
-					Type:      "runtime-request.respond",
+					Type:      t3rpc.CommandRuntimeRequestRespond,
 					CommandID: "cmd-" + randHex(8),
 					ThreadID:  threadID,
 					RequestID: req.ID,
@@ -428,19 +541,17 @@ func driveInterruptTurn(
 			continue
 		}
 		if !interruptSent && (run.Status == "starting" || run.Status == "running") {
-			fmt.Printf("   run %s is %s -> dispatching run.interrupt\n", run.ID, run.Status)
-			res, err := client.DispatchCommand(turnCtx, t3rpc.RunInterruptCommand{
-				Type:      "run.interrupt",
+			fmt.Printf("   run %s is %s -> dispatching thread.stop\n", run.ID, run.Status)
+			res, err := client.DispatchCommand(turnCtx, t3rpc.ThreadStopCommand{
+				Type:      t3rpc.CommandThreadStop,
 				CommandID: "cmd-" + randHex(8),
 				ThreadID:  threadID,
-				RunID:     run.ID,
-				Reason:    "smoke test interrupt",
 			})
 			if err != nil {
-				return runID, "", fmt.Errorf("run.interrupt failed: %w", err)
+				return runID, "", fmt.Errorf("thread.stop failed: %w", err)
 			}
 			interruptSent = true
-			fmt.Printf("   run.interrupt ok: sequence=%d\n", res.Sequence)
+			fmt.Printf("   thread.stop ok: sequence=%d\n", res.Sequence)
 		}
 		if isTerminalRunStatus(run.Status) {
 			return run.ID, run.Status, nil

@@ -68,6 +68,7 @@ func TestFrameEncodeDecode(t *testing.T) {
 }
 
 func TestDialAuthFlowAndUnaryCall(t *testing.T) {
+	bearerToken := makeTestSessionToken(map[string]any{"exp": int64(1796000000000)})
 	var gotGrant, gotSubjectToken, gotAuthHeader, gotProtocol, gotTicket string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -80,7 +81,7 @@ func TestDialAuthFlowAndUnaryCall(t *testing.T) {
 			gotSubjectToken = r.Form.Get("subject_token")
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(AccessTokenResponse{
-				AccessToken:     "bearer-test-token",
+				AccessToken:     bearerToken,
 				IssuedTokenType: AccessTokenType,
 				TokenType:       "Bearer",
 				ExpiresIn:       3600,
@@ -163,7 +164,7 @@ func TestDialAuthFlowAndUnaryCall(t *testing.T) {
 	if gotGrant != TokenExchangeGrantType || gotSubjectToken != "dev-secret-credential" {
 		t.Fatalf("unexpected token exchange params: grant=%q subject=%q", gotGrant, gotSubjectToken)
 	}
-	if gotAuthHeader != "Bearer bearer-test-token" {
+	if gotAuthHeader != "Bearer "+bearerToken {
 		t.Fatalf("unexpected Authorization header: %q", gotAuthHeader)
 	}
 	if gotProtocol != "2" || gotTicket != "ws-ticket-123" {

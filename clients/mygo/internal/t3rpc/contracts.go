@@ -15,6 +15,27 @@ const (
 	MethodProjectsEnsureScratch = "projects.ensureScratch"
 )
 
+// Orchestration command types dispatched through orchestration.dispatchCommand.
+const (
+	CommandThreadCreate          = "thread.create"
+	CommandMessageDispatch       = "message.dispatch"
+	CommandRuntimeRequestRespond = "runtime-request.respond"
+	CommandThreadStop            = "thread.stop"
+)
+
+// MessageDispatchMode type literals.
+const (
+	DispatchModeStartImmediately = "start_immediately"
+	DispatchModeQueueAfterActive = "queue_after_active"
+	DispatchModeSteerActive      = "steer_active"
+)
+
+// DeliveryIntent literals for message.dispatch.
+const (
+	DeliveryIntentAuto  = "auto"
+	DeliveryIntentSteer = "steer"
+)
+
 // ServerProbeResult is returned by server.probe.
 type ServerProbeResult struct {
 	ServerTime string `json:"serverTime,omitempty"`
@@ -54,7 +75,7 @@ type ServerProvider struct {
 	Enabled     bool                  `json:"enabled"`
 	Installed   bool                  `json:"installed"`
 	Status      string                `json:"status"`
-	Models      []ServerProviderModel `json:"models"`
+	Models      []ServerProviderModel `json:"models,omitempty"`
 }
 
 type ServerProviderModel struct {
@@ -100,15 +121,31 @@ type ProjectShell struct {
 	WorkspaceRoot string `json:"workspaceRoot"`
 }
 
+type ThreadLineage struct {
+	ParentThreadID       *string `json:"parentThreadId,omitempty"`
+	RelationshipToParent *string `json:"relationshipToParent,omitempty"`
+	RootThreadID         string  `json:"rootThreadId"`
+	SideChat             bool    `json:"sideChat,omitempty"`
+	WorkflowStep         bool    `json:"workflowStep,omitempty"`
+}
+
 type ThreadShell struct {
 	ID                    string                       `json:"id"`
 	ProjectID             string                       `json:"projectId"`
 	Title                 string                       `json:"title"`
 	Status                string                       `json:"status"`
 	ProviderInstanceID    string                       `json:"providerInstanceId"`
+	ModelSelection        *ModelSelection              `json:"modelSelection,omitempty"`
+	RuntimeMode           string                       `json:"runtimeMode,omitempty"`
+	InteractionMode       string                       `json:"interactionMode,omitempty"`
+	Lineage               *ThreadLineage               `json:"lineage,omitempty"`
 	ActiveRunID           *string                      `json:"activeRunId,omitempty"`
 	LatestRunID           *string                      `json:"latestRunId,omitempty"`
+	ActivityRunStatus     *string                      `json:"activityRunStatus,omitempty"`
 	PendingRuntimeRequest *PendingRuntimeRequestHeader `json:"pendingRuntimeRequest,omitempty"`
+	UpdatedAt             string                       `json:"updatedAt,omitempty"`
+	ArchivedAt            *string                      `json:"archivedAt,omitempty"`
+	DeletedAt             *string                      `json:"deletedAt,omitempty"`
 }
 
 type PendingRuntimeRequestHeader struct {
@@ -133,11 +170,31 @@ type ThreadStreamItem struct {
 	EventType        string             `json:"eventType,omitempty"`
 }
 
+type ThreadSummary struct {
+	ID                     string          `json:"id"`
+	ProjectID              string          `json:"projectId"`
+	Title                  string          `json:"title"`
+	ProviderInstanceID     string          `json:"providerInstanceId,omitempty"`
+	ModelSelection         *ModelSelection `json:"modelSelection,omitempty"`
+	RuntimeMode            string          `json:"runtimeMode,omitempty"`
+	InteractionMode        string          `json:"interactionMode,omitempty"`
+	ActiveProviderThreadID *string         `json:"activeProviderThreadId,omitempty"`
+	Lineage                *ThreadLineage  `json:"lineage,omitempty"`
+	ArchivedAt             *string         `json:"archivedAt,omitempty"`
+	DeletedAt              *string         `json:"deletedAt,omitempty"`
+	UpdatedAt              string          `json:"updatedAt,omitempty"`
+}
+
 type ThreadProjection struct {
-	Thread          json.RawMessage  `json:"thread"`
-	Runs            []RunSummary     `json:"runs"`
-	RuntimeRequests []RuntimeRequest `json:"runtimeRequests"`
-	UpdatedAt       string           `json:"updatedAt"`
+	Thread           ThreadSummary         `json:"thread"`
+	Runs             []RunSummary          `json:"runs"`
+	ProviderSessions []ProviderSession     `json:"providerSessions,omitempty"`
+	ProviderThreads  []ProviderThread      `json:"providerThreads,omitempty"`
+	RuntimeRequests  []RuntimeRequest      `json:"runtimeRequests"`
+	Messages         []ConversationMessage `json:"messages,omitempty"`
+	TurnItems        []TurnItem            `json:"turnItems,omitempty"`
+	VisibleTurnItems []ProjectedTurnItem   `json:"visibleTurnItems,omitempty"`
+	UpdatedAt        string                `json:"updatedAt"`
 }
 
 type ThreadDomainEvent struct {
@@ -150,18 +207,84 @@ type ThreadDomainEvent struct {
 }
 
 type RunSummary struct {
-	ID       string `json:"id"`
-	ThreadID string `json:"threadId"`
-	Ordinal  int    `json:"ordinal"`
-	Status   string `json:"status"`
+	ID               string  `json:"id"`
+	ThreadID         string  `json:"threadId"`
+	Ordinal          int     `json:"ordinal"`
+	Status           string  `json:"status"`
+	UserMessageID    string  `json:"userMessageId,omitempty"`
+	ProviderThreadID *string `json:"providerThreadId,omitempty"`
+	ActiveAttemptID  *string `json:"activeAttemptId,omitempty"`
+	QueuePosition    *int    `json:"queuePosition,omitempty"`
+	QueueHeld        bool    `json:"queueHeld,omitempty"`
+	RequestedAt      string  `json:"requestedAt,omitempty"`
+	StartedAt        *string `json:"startedAt,omitempty"`
+	CompletedAt      *string `json:"completedAt,omitempty"`
+}
+
+type TurnCapabilities struct {
+	SupportsInterrupt                  bool `json:"supportsInterrupt"`
+	SupportsActiveSteering             bool `json:"supportsActiveSteering"`
+	ActiveSteeringDuringCompaction     bool `json:"activeSteeringDuringCompaction,omitempty"`
+	SupportsSteeringByInterruptRestart bool `json:"supportsSteeringByInterruptRestart"`
+	SupportsQueuedMessages             bool `json:"supportsQueuedMessages"`
+}
+
+type ProviderCapabilities struct {
+	Turns TurnCapabilities `json:"turns"`
+}
+
+type ProviderSession struct {
+	ID                 string               `json:"id"`
+	Driver             string               `json:"driver"`
+	ProviderInstanceID string               `json:"providerInstanceId"`
+	Status             string               `json:"status"`
+	Capabilities       ProviderCapabilities `json:"capabilities"`
+}
+
+type ProviderThread struct {
+	ID                string  `json:"id"`
+	AppThreadID       string  `json:"appThreadId"`
+	ProviderSessionID *string `json:"providerSessionId,omitempty"`
+}
+
+type GuestMessageContext struct {
+	Text string `json:"text"`
+}
+
+type MessageContext struct {
+	Guest *GuestMessageContext `json:"guest,omitempty"`
+}
+
+type ConversationMessage struct {
+	ID                  string          `json:"id"`
+	ThreadID            string          `json:"threadId"`
+	RunID               *string         `json:"runId,omitempty"`
+	Role                string          `json:"role"`
+	Text                string          `json:"text"`
+	Context             *MessageContext `json:"context,omitempty"`
+	Notification        json.RawMessage `json:"notification,omitempty"`
+	DelegatedCompletion json.RawMessage `json:"delegatedCompletion,omitempty"`
+	CreatedAt           string          `json:"createdAt,omitempty"`
+	UpdatedAt           string          `json:"updatedAt,omitempty"`
+}
+
+type RuntimeRequestResponseCapability struct {
+	Type              string `json:"type"`
+	ProviderSessionID string `json:"providerSessionId,omitempty"`
+	SupportsFeedback  bool   `json:"supportsFeedback,omitempty"`
+	Reason            string `json:"reason,omitempty"`
 }
 
 type RuntimeRequest struct {
-	ID        string `json:"id"`
-	NodeID    string `json:"nodeId"`
-	Kind      string `json:"kind"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"createdAt"`
+	ID                 string                           `json:"id"`
+	NodeID             string                           `json:"nodeId"`
+	Kind               string                           `json:"kind"`
+	Status             string                           `json:"status"`
+	ResponseCapability RuntimeRequestResponseCapability `json:"responseCapability,omitempty"`
+	CreatedAt          string                           `json:"createdAt"`
+	ResolvedAt         *string                          `json:"resolvedAt,omitempty"`
+	Decision           string                           `json:"decision,omitempty"`
+	Feedback           string                           `json:"feedback,omitempty"`
 }
 
 // DispatchCommandResult is returned by orchestration.dispatchCommand.
@@ -208,6 +331,8 @@ type MessageDispatchCommand struct {
 	Text           string              `json:"text"`
 	Attachments    []json.RawMessage   `json:"attachments"`
 	ModelSelection *ModelSelection     `json:"modelSelection,omitempty"`
+	DeliveryIntent string              `json:"deliveryIntent,omitempty"`
+	ExplicitQueue  bool                `json:"explicitQueue,omitempty"`
 	DispatchMode   MessageDispatchMode `json:"dispatchMode"`
 }
 
@@ -222,13 +347,11 @@ type RuntimeRequestRespondCommand struct {
 	Answers   map[string]any `json:"answers,omitempty"`
 }
 
-// RunInterruptCommand interrupts an active run.
-type RunInterruptCommand struct {
+// ThreadStopCommand stops the active run and background work on a thread.
+type ThreadStopCommand struct {
 	Type      string `json:"type"`
 	CommandID string `json:"commandId"`
 	ThreadID  string `json:"threadId"`
-	RunID     string `json:"runId"`
-	Reason    string `json:"reason,omitempty"`
 }
 
 // EnsureScratchProjectResult is returned by projects.ensureScratch.
