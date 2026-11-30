@@ -140,10 +140,15 @@ func TestDialAuthFlowAndUnaryCall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	authClient := AuthClient{HTTP: srv.Client(), BaseURL: srv.URL}
+	tokRes, err := authClient.ExchangePairing(ctx, "dev-secret-credential", "test-client")
+	if err != nil {
+		t.Fatalf("ExchangePairing failed: %v", err)
+	}
+
 	client, err := Dial(ctx, AuthConfig{
 		BaseURL:     srv.URL,
-		Credential:  "dev-secret-credential",
-		ClientLabel: "test-client",
+		AccessToken: tokRes.AccessToken,
 	}, ClientOptions{
 		PingInterval: time.Second,
 		PingTimeout:  3 * time.Second,

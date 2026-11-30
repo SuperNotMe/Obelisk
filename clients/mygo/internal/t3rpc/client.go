@@ -80,10 +80,12 @@ type Client struct {
 	wg           sync.WaitGroup
 }
 
-// Dial authenticates with the T3 Code server, mints a WebSocket ticket, and opens /ws.
-// When auth.DPoPKey is set, auth.AccessToken must already be populated (exchanged via AuthClient.ExchangePairing).
+// Dial mints a WebSocket ticket with an already-exchanged AccessToken and opens /ws.
 func Dial(ctx context.Context, auth AuthConfig, opts ClientOptions) (*Client, error) {
 	opts = opts.withDefaults()
+	if auth.AccessToken == "" {
+		return nil, errors.New("t3rpc: dial requires AccessToken")
+	}
 	authClient := AuthClient{
 		HTTP:    opts.HTTPClient,
 		BaseURL: auth.BaseURL,
@@ -91,46 +93,7 @@ func Dial(ctx context.Context, auth AuthConfig, opts ClientOptions) (*Client, er
 		Now:     opts.Now,
 	}
 
-	if auth.DPoPKey != nil {
-		if auth.AccessToken == "" {
-			return nil, errors.New("t3rpc: DPoP dial requires AccessToken")
-		}
-		ticketResp, err := authClient.IssueTicket(ctx, auth.AccessToken)
-		if err != nil {
-			return nil, err
-		}
-		wsURL, err := BuildWebSocketURL(auth.BaseURL, ticketResp.Ticket)
-		if err != nil {
-			return nil, err
-		}
-		upgradeProof, err := authClient.SignUpgradeProof(ticketResp.Ticket)
-		if err != nil {
-			return nil, err
-		}
-		dpopOpts := opts
-		var dialOpts websocket.DialOptions
-		if opts.DialOptions != nil {
-			dialOpts = *opts.DialOptions
-		}
-		headers := dialOpts.HTTPHeader.Clone()
-		if headers == nil {
-			headers = make(http.Header, 1)
-		}
-		headers.Set("DPoP", upgradeProof)
-		dialOpts.HTTPHeader = headers
-		dpopOpts.DialOptions = &dialOpts
-		return DialURL(ctx, wsURL, dpopOpts)
-	}
-
-	bearer := auth.BearerToken
-	if bearer == "" {
-		tokenRes, err := authClient.ExchangePairing(ctx, auth.Credential, auth.ClientLabel)
-		if err != nil {
-			return nil, err
-		}
-		bearer = tokenRes.AccessToken
-	}
-	ticketResp, err := authClient.IssueTicket(ctx, bearer)
+	ticketResp, err := authClient.IssueTicket(ctx, auth.AccessToken)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +101,27 @@ func Dial(ctx context.Context, auth AuthConfig, opts ClientOptions) (*Client, er
 	if err != nil {
 		return nil, err
 	}
-	return DialURL(ctx, wsURL, opts)
+	if auth.DPoPKey == nil {
+		return DialURL(ctx, wsURL, opts)
+	}
+
+	upgradeProof, err := authClient.SignUpgradeProof(ticketResp.Ticket)
+	if err != nil {
+		return nil, err
+	}
+	dpopOpts := opts
+	var dialOpts websocket.DialOptions
+	if opts.DialOptions != nil {
+		dialOpts = *opts.DialOptions
+	}
+	headers := dialOpts.HTTPHeader.Clone()
+	if headers == nil {
+		headers = make(http.Header, 1)
+	}
+	headers.Set("DPoP", upgradeProof)
+	dialOpts.HTTPHeader = headers
+	dpopOpts.DialOptions = &dialOpts
+	return DialURL(ctx, wsURL, dpopOpts)
 }
 
 // DialURL connects directly to a prepared /ws URL.
@@ -551,9 +534,7 @@ func (s *Stream) signal() {
 	}
 }
 
-// Next returns the next raw JSON value from the stream, or io.EOF on clean completion.
-// An Ack frame is sent when Next dequeues a server chunk, driving per-stream backpressure.
-func (s *Stream) Next(ctx context.Context) (json.RawMessage, error) {
+func (s *Stream) pop() (json.RawMessage, bool, bool, error) {
 	for {
 		var (
 			item     json.RawMessage
@@ -586,9 +567,9 @@ func (s *Stream) Next(ctx context.Context) (json.RawMessage, error) {
 			err := s.err
 			s.mu.Unlock()
 			if err == nil {
-				return nil, io.EOF
+				return nil, false, true, io.EOF
 			}
-			return nil, err
+			return nil, false, true, err
 		}
 		s.mu.Unlock()
 
@@ -600,18 +581,45 @@ func (s *Stream) Next(ctx context.Context) (json.RawMessage, error) {
 			}
 		}
 		if hasItem {
-			return item, nil
+			return item, true, false, nil
 		}
 		if ackCount > 0 {
 			continue
 		}
+		return nil, false, false, nil
+	}
+}
 
+// Next returns the next raw JSON value from the stream, or io.EOF on clean completion.
+// An Ack frame is sent when Next dequeues a server chunk, driving per-stream backpressure.
+func (s *Stream) Next(ctx context.Context) (json.RawMessage, error) {
+	for {
+		item, ok, done, err := s.pop()
+		if ok {
+			return item, nil
+		}
+		if done {
+			return nil, err
+		}
 		select {
 		case <-s.notify:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
+}
+
+// TryNext returns an already-buffered item without blocking.
+// ok is false when no buffered item is available; err is non-nil only if the stream has ended.
+func (s *Stream) TryNext() (json.RawMessage, bool, error) {
+	item, ok, done, err := s.pop()
+	if ok {
+		return item, true, nil
+	}
+	if done {
+		return nil, false, err
+	}
+	return nil, false, nil
 }
 
 // Close tells the server to stop this stream and ends it locally.
@@ -647,6 +655,20 @@ func (s *TypedStream[T]) Next(ctx context.Context) (T, error) {
 		return zero, fmt.Errorf("decode %s item: %w", s.stream.method, err)
 	}
 	return item, nil
+}
+
+// TryNext returns an already-buffered decoded item without blocking.
+func (s *TypedStream[T]) TryNext() (T, bool, error) {
+	var zero T
+	raw, ok, err := s.stream.TryNext()
+	if !ok {
+		return zero, false, err
+	}
+	var item T
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return zero, false, fmt.Errorf("decode %s item: %w", s.stream.method, err)
+	}
+	return item, true, nil
 }
 
 // Close tells the server to stop this stream and ends it locally.

@@ -43,7 +43,6 @@ func (s *ThreadState) Apply(item t3rpc.ThreadStreamItem) (bool, error) {
 		s.Messages = slices.Clone(p.Messages)
 		s.TurnItems = slices.Clone(p.TurnItems)
 		s.VisibleItems = slices.Clone(p.VisibleTurnItems)
-		s.filterVisibleItems()
 		return true, nil
 	case "synchronized":
 		return false, nil

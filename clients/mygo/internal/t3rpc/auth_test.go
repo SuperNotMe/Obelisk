@@ -351,13 +351,17 @@ func TestDPoPDialAndRenewalFlow(t *testing.T) {
 		t.Fatalf("ExpiresAt = %v, want %v (from token exp, not expires_in)", tokRes.ExpiresAt, initialExp)
 	}
 
-	// 2. Dial rejects DPoP mode without an already-exchanged AccessToken.
+	// 2. Dial rejects empty AccessToken in both DPoP and bearer modes.
 	if _, err := Dial(ctx, AuthConfig{
-		BaseURL:    srv.URL,
-		Credential: "unused-pair-code",
-		DPoPKey:    key,
+		BaseURL: srv.URL,
+		DPoPKey: key,
 	}, ClientOptions{HTTPClient: srv.Client(), Now: clock}); err == nil {
 		t.Fatalf("Dial with DPoPKey and empty AccessToken succeeded, want error")
+	}
+	if _, err := Dial(ctx, AuthConfig{
+		BaseURL: srv.URL,
+	}, ClientOptions{HTTPClient: srv.Client(), Now: clock}); err == nil {
+		t.Fatalf("Dial with empty AccessToken succeeded, want error")
 	}
 
 	// 3. Dial with DPoP access token (exercises /api/auth/websocket-ticket/rpc + /ws DPoP upgrade header).
@@ -365,7 +369,6 @@ func TestDPoPDialAndRenewalFlow(t *testing.T) {
 		BaseURL:     srv.URL,
 		AccessToken: tokRes.AccessToken,
 		DPoPKey:     key,
-		ClientLabel: "mygo-test",
 	}, ClientOptions{
 		HTTPClient:   srv.Client(),
 		PingInterval: time.Second,

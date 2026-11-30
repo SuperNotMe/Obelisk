@@ -76,16 +76,13 @@ func parseAuthError(endpoint string, statusCode int, body []byte) *AuthError {
 	return ae
 }
 
-// AuthConfig configures authentication for Dial:
-//   - DPoP mode: DPoPKey != nil and AccessToken != "" (obtain AccessToken first via AuthClient.ExchangePairing).
-//   - Bearer dev mode: DPoPKey == nil with BearerToken != "" or Credential != "".
+// AuthConfig configures authentication for Dial with an already-exchanged access token:
+//   - DPoP mode: DPoPKey != nil and AccessToken != "".
+//   - Bearer dev mode: DPoPKey == nil and AccessToken != "".
 type AuthConfig struct {
 	BaseURL     string
-	Credential  string
-	BearerToken string
 	AccessToken string
 	DPoPKey     *DPoPKey
-	ClientLabel string
 }
 
 // AccessTokenResponse is the JSON payload returned by POST /oauth/token.

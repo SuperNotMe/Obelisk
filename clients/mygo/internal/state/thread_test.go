@@ -313,30 +313,32 @@ func TestThreadStateVisibilityFiltering_OrchestrationV2Timeline(t *testing.T) {
 
 	t.Run("undelivered cancelled queued_turn stays hidden, delivered cancelled queued_turn stays visible", func(t *testing.T) {
 		var s ThreadState
-		hidden := t3rpc.TurnItem{
-			ID:          "ti-hidden",
-			Type:        t3rpc.TurnItemTypeUserMessage,
-			RunID:       strPtr("r-undelivered"),
-			Ordinal:     1,
-			UserMessage: &t3rpc.UserMessageItem{MessageID: "m1", InputIntent: "queued_turn", Text: "dropped"},
-		}
-		shown := t3rpc.TurnItem{
-			ID:          "ti-shown",
-			Type:        t3rpc.TurnItemTypeUserMessage,
-			RunID:       strPtr("r-delivered"),
-			Ordinal:     2,
-			UserMessage: &t3rpc.UserMessageItem{MessageID: "m2", InputIntent: "queued_turn", Text: "delivered"},
-		}
 		if _, err := s.Apply(makeThreadSnapshot(1, &t3rpc.ThreadProjection{
 			Thread: t3rpc.ThreadSummary{ID: "th-1"},
 			Runs: []t3rpc.RunSummary{
 				{ID: "r-undelivered", ThreadID: "th-1", Ordinal: 1, Status: "cancelled", StartedAt: nil},
 				{ID: "r-delivered", ThreadID: "th-1", Ordinal: 2, Status: "cancelled", StartedAt: strPtr("2026-11-29T10:00:00Z")},
 			},
-			TurnItems:        []t3rpc.TurnItem{hidden, shown},
-			VisibleTurnItems: []t3rpc.ProjectedTurnItem{localRow(0, "th-1", hidden), localRow(1, "th-1", shown)},
+			VisibleTurnItems: []t3rpc.ProjectedTurnItem{},
 		})); err != nil {
 			t.Fatalf("snapshot: %v", err)
+		}
+		payloads := []string{
+			`{"id":"ti-hidden","type":"user_message","runId":"r-undelivered","ordinal":1,"status":"completed","messageId":"m1","inputIntent":"queued_turn","text":"dropped"}`,
+			`{"id":"ti-shown","type":"user_message","runId":"r-delivered","ordinal":2,"status":"completed","messageId":"m2","inputIntent":"queued_turn","text":"delivered"}`,
+		}
+		for i, payload := range payloads {
+			if _, err := s.Apply(t3rpc.ThreadStreamItem{
+				Kind:     "event",
+				Sequence: int64(2 + i),
+				Event: &t3rpc.ThreadDomainEvent{
+					ThreadID: "th-1",
+					Type:     "turn-item.updated",
+					Payload:  json.RawMessage(payload),
+				},
+			}); err != nil {
+				t.Fatalf("turn-item.updated: %v", err)
+			}
 		}
 		assertVisibleIDs(t, s.VisibleItems, []string{"ti-shown"})
 	})
