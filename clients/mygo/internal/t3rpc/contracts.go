@@ -68,20 +68,34 @@ type EnvironmentDescriptor struct {
 	OrchestrationProtocolVersion int    `json:"orchestrationProtocolVersion,omitempty"`
 }
 
+type ServerProviderAuth struct {
+	Status string `json:"status,omitempty"`
+}
+
+type ServerProviderSubProvider struct {
+	Name              string `json:"name"`
+	UnavailableReason string `json:"unavailableReason,omitempty"`
+}
+
 type ServerProvider struct {
-	InstanceID  string                `json:"instanceId"`
-	Driver      string                `json:"driver"`
-	DisplayName string                `json:"displayName,omitempty"`
-	Enabled     bool                  `json:"enabled"`
-	Installed   bool                  `json:"installed"`
-	Status      string                `json:"status"`
-	Models      []ServerProviderModel `json:"models,omitempty"`
+	InstanceID     string                      `json:"instanceId"`
+	Driver         string                      `json:"driver"`
+	DisplayName    string                      `json:"displayName,omitempty"`
+	Enabled        bool                        `json:"enabled"`
+	Installed      bool                        `json:"installed"`
+	Status         string                      `json:"status"`
+	Auth           ServerProviderAuth          `json:"auth,omitempty"`
+	Availability   string                      `json:"availability,omitempty"`
+	SubProviders   []ServerProviderSubProvider `json:"subProviders,omitempty"`
+	ModelsRetained bool                        `json:"modelsRetained,omitempty"`
+	Models         []ServerProviderModel       `json:"models,omitempty"`
 }
 
 type ServerProviderModel struct {
-	Slug      string `json:"slug"`
-	Name      string `json:"name"`
-	IsDefault bool   `json:"isDefault,omitempty"`
+	Slug        string `json:"slug"`
+	Name        string `json:"name"`
+	SubProvider string `json:"subProvider,omitempty"`
+	IsDefault   bool   `json:"isDefault,omitempty"`
 }
 
 // ProviderStatusesPayload is the payload for providerStatuses / providerStatusDeltas events.
@@ -188,6 +202,7 @@ type ThreadSummary struct {
 type ThreadProjection struct {
 	Thread           ThreadSummary         `json:"thread"`
 	Runs             []RunSummary          `json:"runs"`
+	Attempts         []RunAttempt          `json:"attempts,omitempty"`
 	ProviderSessions []ProviderSession     `json:"providerSessions,omitempty"`
 	ProviderThreads  []ProviderThread      `json:"providerThreads,omitempty"`
 	RuntimeRequests  []RuntimeRequest      `json:"runtimeRequests"`
@@ -195,6 +210,13 @@ type ThreadProjection struct {
 	TurnItems        []TurnItem            `json:"turnItems,omitempty"`
 	VisibleTurnItems []ProjectedTurnItem   `json:"visibleTurnItems,omitempty"`
 	UpdatedAt        string                `json:"updatedAt"`
+}
+
+type RunAttempt struct {
+	ID         string `json:"id"`
+	RunID      string `json:"runId"`
+	RootNodeID string `json:"rootNodeId"`
+	Status     string `json:"status"`
 }
 
 type ThreadDomainEvent struct {
@@ -241,10 +263,17 @@ type ProviderSession struct {
 	Capabilities       ProviderCapabilities `json:"capabilities"`
 }
 
+type ProviderSessionDetached struct {
+	ProviderSessionID string `json:"providerSessionId"`
+}
+
 type ProviderThread struct {
-	ID                string  `json:"id"`
-	AppThreadID       string  `json:"appThreadId"`
-	ProviderSessionID *string `json:"providerSessionId,omitempty"`
+	ID                string          `json:"id"`
+	AppThreadID       string          `json:"appThreadId"`
+	ProviderSessionID *string         `json:"providerSessionId,omitempty"`
+	Status            string          `json:"status,omitempty"`
+	FirstRunOrdinal   *int            `json:"firstRunOrdinal,omitempty"`
+	NativeThreadRef   json.RawMessage `json:"nativeThreadRef,omitempty"`
 }
 
 type GuestMessageContext struct {

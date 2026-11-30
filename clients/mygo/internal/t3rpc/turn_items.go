@@ -28,6 +28,7 @@ type TurnItem struct {
 	ID          string          `json:"id"`
 	Type        string          `json:"type"`
 	RunID       *string         `json:"runId,omitempty"`
+	NodeID      *string         `json:"nodeId,omitempty"`
 	Ordinal     int             `json:"ordinal"`
 	Status      string          `json:"status"`
 	Title       *string         `json:"title,omitempty"`
@@ -50,16 +51,14 @@ type UserMessageItem struct {
 	MessageID   string `json:"messageId"`
 	InputIntent string `json:"inputIntent"`
 	Text        string `json:"text"`
-	TextOmitted bool   `json:"textOmitted,omitempty"`
 }
 
 type AssistantMessageItem struct {
-	MessageID   string `json:"messageId"`
-	Phase       string `json:"phase,omitempty"`
-	Delivery    string `json:"delivery,omitempty"`
-	Text        string `json:"text"`
-	TextOmitted bool   `json:"textOmitted,omitempty"`
-	Streaming   bool   `json:"streaming"`
+	MessageID string `json:"messageId"`
+	Phase     string `json:"phase,omitempty"`
+	Delivery  string `json:"delivery,omitempty"`
+	Text      string `json:"text"`
+	Streaming bool   `json:"streaming"`
 }
 
 type ReasoningItem struct {
@@ -73,12 +72,19 @@ type ProposedPlanItem struct {
 	Streaming bool   `json:"streaming"`
 }
 
+type ProviderApprovalOption struct {
+	Decision string `json:"decision"`
+	Label    string `json:"label"`
+	Warning  string `json:"warning,omitempty"`
+}
+
 type ApprovalRequestItem struct {
-	RequestID   string `json:"requestId"`
-	RequestKind string `json:"requestKind"`
-	Prompt      string `json:"prompt,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-	AppName     string `json:"appName,omitempty"`
+	RequestID   string                   `json:"requestId"`
+	RequestKind string                   `json:"requestKind"`
+	Prompt      string                   `json:"prompt,omitempty"`
+	Reason      string                   `json:"reason,omitempty"`
+	AppName     string                   `json:"appName,omitempty"`
+	Options     []ProviderApprovalOption `json:"options,omitempty"`
 }
 
 type ProviderFailure struct {
