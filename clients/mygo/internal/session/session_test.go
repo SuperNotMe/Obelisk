@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1643,6 +1644,88 @@ func TestSessionCloseDuringBackoffAndPair(t *testing.T) {
 		waitRecv(t, started, "in-flight Pair HTTP request")
 		sess.Close()
 	})
+}
+
+type blockingStore struct {
+	memStore
+	loading chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingStore) Load() (creds.Credentials, error) {
+	close(b.loading)
+	<-b.release
+	return b.memStore.Load()
+}
+
+func TestSessionStartWithoutCredentialsIsUnpaired(t *testing.T) {
+	ui := newUIRunner()
+	var statuses []Status
+	var sess *Session
+	sess = New(Options{
+		Store:    &memStore{},
+		Post:     ui.Post,
+		OnChange: func() { statuses = append(statuses, sess.Status()) },
+		Dial: func(ctx context.Context, auth t3rpc.AuthConfig) (Conn, error) {
+			t.Error("dialed without credentials")
+			return nil, errors.New("unexpected dial")
+		},
+	})
+	defer sess.Close()
+
+	sess.Start()
+	ui.WaitUntil(t, func() bool { return len(statuses) == 2 })
+	if statuses[0] != StatusConnecting || statuses[1] != StatusUnpaired {
+		t.Fatalf("statuses = %v, want [Connecting Unpaired]", statuses)
+	}
+}
+
+func TestSessionStartLoadsInBackgroundAndCloseStopsIt(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	store := &blockingStore{loading: make(chan struct{}), release: make(chan struct{})}
+	_ = store.Save(makeTestCreds(t, "http://127.0.0.1:13773", false, now.Add(time.Hour)))
+	ui := newUIRunner()
+	sess := New(Options{
+		Store: store,
+		Post:  ui.Post,
+		Clock: newFakeClock(now),
+		Dial:  func(ctx context.Context, auth t3rpc.AuthConfig) (Conn, error) { return newFakeConn(), nil },
+	})
+
+	started := make(chan struct{})
+	go func() {
+		sess.Start()
+		close(started)
+	}()
+	waitRecv(t, started, "Start to return while the store is loading")
+	waitRecv(t, store.loading, "store load")
+	ui.Drain()
+	if sess.Status() != StatusConnecting {
+		t.Fatalf("status while loading = %v, want Connecting", sess.Status())
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		sess.Close()
+		close(closed)
+	}()
+	for !sess.isClosed() {
+		runtime.Gosched()
+	}
+	close(store.release)
+	waitRecv(t, closed, "Close to return")
+
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.hasCreds || sess.supCancel != nil {
+		t.Fatalf("after Close: hasCreds=%v supervisor started=%v, want neither", sess.hasCreds, sess.supCancel != nil)
+	}
+}
+
+func (s *Session) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 func TestSessionRetryNowInterruptsBackoff(t *testing.T) {

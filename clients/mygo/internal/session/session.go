@@ -148,56 +148,75 @@ func New(opts Options) *Session {
 	}
 }
 
+// Start loads the stored credentials off the UI thread, as a keychain prompt can block it, then connects.
 func (s *Session) Start() {
-	loaded, err := s.store.Load()
-	if err != nil {
-		if errors.Is(err, creds.ErrNotFound) {
-			s.setStatus(StatusUnpaired, nil, time.Time{})
-			return
-		}
-		s.setStatus(StatusUnpaired, err, time.Time{})
-		return
-	}
-	if loaded.BaseURL == "" || loaded.AccessToken == "" {
-		s.setStatus(StatusUnpaired, nil, time.Time{})
-		return
-	}
-
-	var key *t3rpc.DPoPKey
-	if len(loaded.DPoPKeyJWK) > 0 {
-		parsedKey, err := t3rpc.ParseDPoPKeyJWK(loaded.DPoPKeyJWK)
-		if err != nil {
-			s.setStatus(StatusUnpaired, fmt.Errorf("parse stored DPoP key: %w", err), time.Time{})
-			return
-		}
-		key = parsedKey
-	}
-
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
-	s.creds = loaded
-	s.hasCreds = true
-	s.dpopKey = key
+	gen := s.pairGen
+	s.wg.Add(1)
 	s.mu.Unlock()
 
-	s.postUI(func() {
-		s.status = StatusConnecting
-		s.baseURL = loaded.BaseURL
-		s.tokenExpiresAt = loaded.ExpiresAt
-		s.tokenRenewable = loaded.Renewable
-		s.lastError = nil
-		s.nextRetryAt = time.Time{}
-		s.notifyChange()
-	})
+	s.setStatus(StatusConnecting, nil, time.Time{})
+	go func() {
+		defer s.wg.Done()
+		loaded, key, err := s.loadCreds()
 
-	s.mu.Lock()
-	if !s.closed {
-		s.startSupervisorLocked()
+		s.mu.Lock()
+		if s.closed || s.pairGen != gen {
+			s.mu.Unlock()
+			return
+		}
+		if loaded == nil {
+			s.mu.Unlock()
+			s.setStatus(StatusUnpaired, err, time.Time{})
+			return
+		}
+		s.creds = *loaded
+		s.hasCreds = true
+		s.dpopKey = key
+		s.mu.Unlock()
+
+		s.postUI(func() {
+			s.status = StatusConnecting
+			s.baseURL = loaded.BaseURL
+			s.tokenExpiresAt = loaded.ExpiresAt
+			s.tokenRenewable = loaded.Renewable
+			s.lastError = nil
+			s.nextRetryAt = time.Time{}
+			s.notifyChange()
+		})
+
+		s.mu.Lock()
+		if !s.closed && s.pairGen == gen {
+			s.startSupervisorLocked()
+		}
+		s.mu.Unlock()
+	}()
+}
+
+// loadCreds returns nil credentials when the session must pair, with the reason if it is an error.
+func (s *Session) loadCreds() (*creds.Credentials, *t3rpc.DPoPKey, error) {
+	loaded, err := s.store.Load()
+	if errors.Is(err, creds.ErrNotFound) {
+		return nil, nil, nil
 	}
-	s.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	if loaded.BaseURL == "" || loaded.AccessToken == "" {
+		return nil, nil, nil
+	}
+	var key *t3rpc.DPoPKey
+	if len(loaded.DPoPKeyJWK) > 0 {
+		key, err = t3rpc.ParseDPoPKeyJWK(loaded.DPoPKeyJWK)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse stored DPoP key: %w", err)
+		}
+	}
+	return &loaded, key, nil
 }
 
 func (s *Session) Close() {

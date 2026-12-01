@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"testing"
 
 	"obelisk/clients/mygo/internal/t3rpc"
@@ -241,5 +242,85 @@ func TestShellStateSidebarFiltering_OrchestrationV2Lineage(t *testing.T) {
 	}
 	if got[4].ID != "t-dynamic-tool" || !got[4].Running || !got[4].PendingApproval {
 		t.Fatalf("thread[4] = %+v, want t-dynamic-tool PendingApproval=true (models.ts sidebar rule)", got[4])
+	}
+}
+
+// The server follows its shell snapshot with a project-metadata refresh that carries no threads
+// (ws.ts loadProjectMetadataSnapshot); it must not clear the threads (shellReducer.ts).
+func TestShellStateApply_EnrichmentSnapshotKeepsThreads(t *testing.T) {
+	var s ShellState
+	frames := []string{
+		`{"kind":"snapshot","snapshot":{"schemaVersion":2,"snapshotSequence":270,"projects":[{"id":"p1","title":"Alpha","workspaceRoot":"/alpha"}],"threads":[{"id":"t1","projectId":"p1","title":"First","status":"idle"}],"archivedThreads":[]}}`,
+		`{"kind":"snapshot","snapshot":{"schemaVersion":2,"snapshotSequence":270,"projects":[{"id":"p1","title":"Alpha","workspaceRoot":"/alpha"}],"threads":[],"archivedThreads":[]},"resolvedRepositoryIdentityRoots":[]}`,
+	}
+	for _, frame := range frames {
+		var item t3rpc.ShellStreamItem
+		if err := json.Unmarshal([]byte(frame), &item); err != nil {
+			t.Fatal(err)
+		}
+		s.Apply(item)
+	}
+	if len(s.Threads) != 1 || len(s.Sidebar()[0].Threads) != 1 {
+		t.Fatalf("enrichment snapshot cleared threads: %+v", s.Threads)
+	}
+}
+
+// On resume the metadata snapshot carries the server's high-water sequence ahead of the replayed
+// events (ws.ts subscribeShell); taking that sequence would drop them.
+func TestShellStateApply_EnrichmentSnapshotKeepsSequence(t *testing.T) {
+	var s ShellState
+	s.Apply(t3rpc.ShellStreamItem{Kind: "snapshot", Snapshot: &t3rpc.ShellSnapshot{
+		SnapshotSequence: 10,
+		Projects:         []t3rpc.ProjectShell{{ID: "p1", Title: "Alpha"}},
+	}})
+	if s.Apply(t3rpc.ShellStreamItem{
+		Kind:                            "snapshot",
+		Snapshot:                        &t3rpc.ShellSnapshot{SnapshotSequence: 20, Projects: []t3rpc.ProjectShell{{ID: "p1", Title: "Alpha"}}},
+		ResolvedRepositoryIdentityRoots: []string{"/alpha"},
+	}) {
+		t.Fatal("metadata snapshot reported a change")
+	}
+	if s.Sequence != 10 {
+		t.Fatalf("metadata snapshot moved Sequence to %d", s.Sequence)
+	}
+	if !s.Apply(t3rpc.ShellStreamItem{
+		Kind:     "thread.updated",
+		Sequence: 15,
+		Location: "active",
+		Thread:   &t3rpc.ThreadShell{ID: "t1", ProjectID: "p1", Title: "Replayed"},
+	}) || len(s.Threads) != 1 {
+		t.Fatalf("replayed event after the metadata snapshot was dropped: %+v", s)
+	}
+}
+
+func TestShellStateApply_UnchangedThreadResendOnlyAdvancesSequence(t *testing.T) {
+	var s ShellState
+	thread := t3rpc.ThreadShell{ID: "t1", ProjectID: "p1", Title: "First", ActiveRunID: strPtr("r1")}
+	s.Apply(t3rpc.ShellStreamItem{Kind: "thread.updated", Sequence: 1, Location: "active", Thread: &thread})
+	resent := thread
+	resent.ActiveRunID = strPtr("r1")
+	if s.Apply(t3rpc.ShellStreamItem{Kind: "thread.updated", Sequence: 2, Location: "active", Thread: &resent}) {
+		t.Error("an unchanged thread shell reported a change")
+	}
+	if s.Sequence != 2 {
+		t.Errorf("Sequence = %d, want 2", s.Sequence)
+	}
+}
+
+func TestShellStateSidebar_PendingUserInput(t *testing.T) {
+	s := ShellState{
+		Projects: []t3rpc.ProjectShell{{ID: "p1"}},
+		Threads: []t3rpc.ThreadShell{
+			{ID: "input", ProjectID: "p1", PendingRuntimeRequest: &t3rpc.PendingRuntimeRequestHeader{ID: "r1", Kind: "user_input"}},
+			{ID: "approval", ProjectID: "p1", PendingRuntimeRequest: &t3rpc.PendingRuntimeRequestHeader{ID: "r2", Kind: "command"}},
+		},
+	}
+	for _, th := range s.Sidebar()[0].Threads {
+		if got, want := th.PendingUserInput, th.ID == "input"; got != want {
+			t.Errorf("%s: PendingUserInput = %v, want %v", th.ID, got, want)
+		}
+		if got, want := th.PendingApproval, th.ID == "approval"; got != want {
+			t.Errorf("%s: PendingApproval = %v, want %v", th.ID, got, want)
+		}
 	}
 }

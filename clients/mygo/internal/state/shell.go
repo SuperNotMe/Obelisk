@@ -1,6 +1,7 @@
 package state
 
 import (
+	"reflect"
 	"slices"
 
 	"obelisk/clients/mygo/internal/t3rpc"
@@ -8,13 +9,14 @@ import (
 
 // SidebarThread is a top-level active thread rendered in the sidebar.
 type SidebarThread struct {
-	ID              string
-	ProjectID       string
-	Title           string
-	Status          string
-	Running         bool
-	PendingApproval bool
-	UpdatedAt       string
+	ID               string
+	ProjectID        string
+	Title            string
+	Status           string
+	Running          bool
+	PendingApproval  bool
+	PendingUserInput bool
+	UpdatedAt        string
 }
 
 // SidebarProject groups listed active threads under their project.
@@ -37,7 +39,8 @@ type ShellState struct {
 func (s *ShellState) Apply(item t3rpc.ShellStreamItem) bool {
 	switch item.Kind {
 	case "snapshot":
-		if item.Snapshot == nil {
+		// A metadata-only refresh changes repository identities, which the sidebar does not show.
+		if item.Snapshot == nil || item.ResolvedRepositoryIdentityRoots != nil {
 			return false
 		}
 		s.Sequence = item.Snapshot.SnapshotSequence
@@ -71,6 +74,11 @@ func (s *ShellState) Apply(item t3rpc.ShellStreamItem) bool {
 		}
 		id := item.Thread.ID
 		if item.Location == "active" {
+			// The server resends unchanged shells every 5 seconds to advance resume cursors (ShellStream.ts).
+			if i := slices.IndexFunc(s.Threads, func(t t3rpc.ThreadShell) bool { return t.ID == id }); i >= 0 && reflect.DeepEqual(s.Threads[i], *item.Thread) {
+				s.Sequence = item.Sequence
+				return false
+			}
 			s.Threads = upsertBy(s.Threads, *item.Thread, func(t t3rpc.ThreadShell) bool { return t.ID == id })
 		} else {
 			s.Threads = removeBy(s.Threads, func(t t3rpc.ThreadShell) bool { return t.ID == id })
@@ -106,13 +114,14 @@ func (s *ShellState) Sidebar() []SidebarProject {
 			continue
 		}
 		byProject[t.ProjectID] = append(byProject[t.ProjectID], SidebarThread{
-			ID:              t.ID,
-			ProjectID:       t.ProjectID,
-			Title:           t.Title,
-			Status:          t.Status,
-			Running:         isShellThreadRunning(t),
-			PendingApproval: hasSidebarPendingApproval(t.PendingRuntimeRequest),
-			UpdatedAt:       t.UpdatedAt,
+			ID:               t.ID,
+			ProjectID:        t.ProjectID,
+			Title:            t.Title,
+			Status:           t.Status,
+			Running:          isShellThreadRunning(t),
+			PendingApproval:  hasSidebarPendingApproval(t.PendingRuntimeRequest),
+			PendingUserInput: t.PendingRuntimeRequest != nil && t.PendingRuntimeRequest.Kind == "user_input",
+			UpdatedAt:        t.UpdatedAt,
 		})
 	}
 

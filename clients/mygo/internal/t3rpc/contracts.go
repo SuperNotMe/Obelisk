@@ -119,6 +119,8 @@ type ShellStreamItem struct {
 	ProjectID string         `json:"projectId,omitempty"`
 	Thread    *ThreadShell   `json:"thread,omitempty"`
 	ThreadID  string         `json:"threadId,omitempty"`
+	// Present, even empty, only on a snapshot that refreshes project metadata and carries no threads.
+	ResolvedRepositoryIdentityRoots []string `json:"resolvedRepositoryIdentityRoots,omitempty"`
 }
 
 type ShellSnapshot struct {

@@ -17,9 +17,19 @@ const (
 	TurnItemTypeUserInputRequest    = "user_input_request"
 	TurnItemTypeSecretRequest       = "secret_request"
 	TurnItemTypeLinkRequest         = "link_request"
+	TurnItemTypeFeedbackRequest     = "feedback_request"
+	TurnItemTypeTodoList            = "todo_list"
+	TurnItemTypeCheckpoint          = "checkpoint"
 	TurnItemTypeCompaction          = "compaction"
 	TurnItemTypeRunInterruptRequest = "run_interrupt_request"
 	TurnItemTypeRunInterruptResult  = "run_interrupt_result"
+
+	TurnItemTypeCommandExecution = "command_execution"
+	TurnItemTypeFileChange       = "file_change"
+	TurnItemTypeFileSearch       = "file_search"
+	TurnItemTypeWebSearch        = "web_search"
+	TurnItemTypeDynamicTool      = "dynamic_tool"
+	TurnItemTypeSubagent         = "subagent"
 )
 
 // TurnItem holds the common wire fields, raw JSON, and Phase 1 typed payloads for known types.
@@ -44,6 +54,8 @@ type TurnItem struct {
 	ApprovalRequest  *ApprovalRequestItem  `json:"-"`
 	Error            *ErrorItem            `json:"-"`
 	SystemNotice     *SystemNoticeItem     `json:"-"`
+	TodoList         *TodoListItem         `json:"-"`
+	InterruptResult  *InterruptResultItem  `json:"-"`
 	RequestRef       *RequestRefItem       `json:"-"`
 }
 
@@ -111,8 +123,21 @@ type SystemNoticeItem struct {
 	Level   string `json:"level,omitempty"`
 }
 
+type PlanStep struct {
+	Text   string `json:"text"`
+	Status string `json:"status"`
+}
+
+type TodoListItem struct {
+	Steps []PlanStep `json:"steps"`
+}
+
+type InterruptResultItem struct {
+	Message string `json:"message"`
+}
+
 // RequestRefItem carries requestId (present on user_input_request) and placeholder metadata
-// for user_input_request, secret_request, and link_request items.
+// for user_input_request, secret_request, link_request, and feedback_request items.
 type RequestRefItem struct {
 	RequestID string `json:"requestId,omitempty"`
 	Label     string `json:"label,omitempty"`
@@ -152,7 +177,11 @@ func (t *TurnItem) UnmarshalJSON(data []byte) error {
 		out.Error, err = decodeAs[ErrorItem](data)
 	case TurnItemTypeSystemNotice:
 		out.SystemNotice, err = decodeAs[SystemNoticeItem](data)
-	case TurnItemTypeUserInputRequest, TurnItemTypeSecretRequest, TurnItemTypeLinkRequest:
+	case TurnItemTypeTodoList:
+		out.TodoList, err = decodeAs[TodoListItem](data)
+	case TurnItemTypeRunInterruptResult:
+		out.InterruptResult, err = decodeAs[InterruptResultItem](data)
+	case TurnItemTypeUserInputRequest, TurnItemTypeSecretRequest, TurnItemTypeLinkRequest, TurnItemTypeFeedbackRequest:
 		out.RequestRef, err = decodeAs[RequestRefItem](data)
 	}
 	if err != nil {

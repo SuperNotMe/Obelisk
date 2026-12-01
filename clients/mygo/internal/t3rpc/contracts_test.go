@@ -139,6 +139,31 @@ func TestTurnItemDecodingAndUnknownType(t *testing.T) {
 			},
 		},
 		{
+			name: "todo_list",
+			raw: `{
+				"id":"ti-11","type":"todo_list","threadId":"th-1","runId":"run-1","ordinal":11,
+				"status":"completed","updatedAt":"2026-11-29T10:00:09Z","planId":"plan-1",
+				"steps":[{"id":"s1","text":"Read","status":"completed"},{"id":"s2","text":"Write","status":"running"}]
+			}`,
+			check: func(t *testing.T, item TurnItem) {
+				if item.TodoList == nil || len(item.TodoList.Steps) != 2 || item.TodoList.Steps[1] != (PlanStep{Text: "Write", Status: "running"}) {
+					t.Fatalf("unexpected TodoList: %+v", item.TodoList)
+				}
+			},
+		},
+		{
+			name: "run_interrupt_result",
+			raw: `{
+				"id":"ti-12","type":"run_interrupt_result","threadId":"th-1","runId":"run-1","ordinal":12,
+				"status":"completed","updatedAt":"2026-11-29T10:00:09Z","message":"Stopped"
+			}`,
+			check: func(t *testing.T, item TurnItem) {
+				if item.InterruptResult == nil || item.InterruptResult.Message != "Stopped" {
+					t.Fatalf("unexpected InterruptResult: %+v", item.InterruptResult)
+				}
+			},
+		},
+		{
 			name: "command_execution summary keeps raw",
 			raw: `{
 				"id":"ti-10","type":"command_execution","threadId":"th-1","runId":"run-1","ordinal":10,
