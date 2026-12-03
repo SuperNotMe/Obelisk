@@ -849,3 +849,33 @@ func TestThreadStateProviderSessionAndThreadEvents(t *testing.T) {
 		t.Fatalf("expected detached session removed and CanSteer=true")
 	}
 }
+
+// The server sends the cursor to collapsed work once; later updates of the item keep it
+// (orchestrationV2Projection.ts).
+func TestThreadStateTurnItemUpdateKeepsDeferredWork(t *testing.T) {
+	var s ThreadState
+	update := func(seq int64, payload string) {
+		t.Helper()
+		if _, err := s.Apply(t3rpc.ThreadStreamItem{Kind: "event", Sequence: seq, Event: &t3rpc.ThreadDomainEvent{
+			ThreadID: "th-1", Type: "turn-item.updated", Payload: json.RawMessage(payload),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Apply(makeThreadSnapshot(1, &t3rpc.ThreadProjection{Thread: t3rpc.ThreadSummary{ID: "th-1"}})); err != nil {
+		t.Fatal(err)
+	}
+	first := t3rpc.DeferredWork{Cursor: "c-1", ItemCount: 3, LastOrdinal: 7}
+	update(2, `{"id":"w1","type":"command_execution","ordinal":1,"status":"running","input":"Preparing workspace",
+		"deferredWork":{"cursor":"c-1","itemCount":3,"lastOrdinal":7}}`)
+	update(3, `{"id":"w1","type":"command_execution","ordinal":1,"status":"completed","input":"Preparing workspace"}`)
+	update(4, `{"id":"w1","type":"command_execution","ordinal":1,"status":"completed","input":"Preparing workspace",
+		"deferredWork":{"cursor":"c-2","itemCount":5,"lastOrdinal":9}}`)
+
+	if got := s.TurnItems[0]; got.Status != "completed" || got.DeferredWork == nil || *got.DeferredWork != first {
+		t.Fatalf("turn item = status %q, deferred work %+v; want completed, %+v", got.Status, got.DeferredWork, first)
+	}
+	if got := s.VisibleItems[0].Item.DeferredWork; got == nil || *got != first {
+		t.Fatalf("visible item deferred work = %+v, want %+v", got, first)
+	}
+}

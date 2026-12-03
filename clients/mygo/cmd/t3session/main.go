@@ -177,8 +177,11 @@ func runFull(
 	sess.Pair(pairRaw)
 
 	if err := ui.waitUntil(ctx, "connected + provider ready + shell loaded", func() bool {
+		if sess.PairError() != nil {
+			log.Fatalf("Pair failed: %v", sess.PairError())
+		}
 		if sess.ActionError() != nil {
-			log.Fatalf("Pair failed: %v", sess.ActionError())
+			log.Fatalf("Pair saved no credentials: %v", sess.ActionError())
 		}
 		if sess.Status() != session.StatusConnected || len(sess.Sidebar()) == 0 {
 			return false

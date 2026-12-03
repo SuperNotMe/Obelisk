@@ -180,6 +180,26 @@ func TestTurnItemDecodingAndUnknownType(t *testing.T) {
 				if len(item.Raw) == 0 {
 					t.Fatalf("expected Raw JSON preserved")
 				}
+				if item.CommandExecution == nil || item.CommandExecution.Input != "go test ./..." {
+					t.Fatalf("unexpected CommandExecution: %+v", item.CommandExecution)
+				}
+				if item.DeferredWork != nil {
+					t.Fatalf("DeferredWork set without deferredWork on the wire: %+v", item.DeferredWork)
+				}
+			},
+		},
+		{
+			name: "deferredWork on any item",
+			raw: `{
+				"id":"ti-11","type":"command_execution","threadId":"th-1","runId":"run-1","ordinal":11,
+				"status":"completed","title":"Workspace ready","updatedAt":"2026-11-29T10:00:09Z",
+				"input":"Preparing workspace","deferredWork":{"cursor":"c-1","itemCount":4,"lastOrdinal":15}
+			}`,
+			check: func(t *testing.T, item TurnItem) {
+				want := DeferredWork{Cursor: "c-1", ItemCount: 4, LastOrdinal: 15}
+				if item.DeferredWork == nil || *item.DeferredWork != want {
+					t.Fatalf("DeferredWork = %+v, want %+v", item.DeferredWork, want)
+				}
 			},
 		},
 		{

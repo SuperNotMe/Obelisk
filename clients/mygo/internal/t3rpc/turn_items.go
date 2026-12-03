@@ -35,17 +35,19 @@ const (
 // TurnItem holds the common wire fields, raw JSON, and Phase 1 typed payloads for known types.
 // Unknown item types keep their common fields and Raw without failing decoding.
 type TurnItem struct {
-	ID          string          `json:"id"`
-	Type        string          `json:"type"`
-	RunID       *string         `json:"runId,omitempty"`
-	NodeID      *string         `json:"nodeId,omitempty"`
-	Ordinal     int             `json:"ordinal"`
-	Status      string          `json:"status"`
-	Title       *string         `json:"title,omitempty"`
-	StartedAt   *string         `json:"startedAt,omitempty"`
-	CompletedAt *string         `json:"completedAt,omitempty"`
-	UpdatedAt   string          `json:"updatedAt"`
-	Raw         json.RawMessage `json:"-"`
+	ID          string  `json:"id"`
+	Type        string  `json:"type"`
+	RunID       *string `json:"runId,omitempty"`
+	NodeID      *string `json:"nodeId,omitempty"`
+	Ordinal     int     `json:"ordinal"`
+	Status      string  `json:"status"`
+	Title       *string `json:"title,omitempty"`
+	StartedAt   *string `json:"startedAt,omitempty"`
+	CompletedAt *string `json:"completedAt,omitempty"`
+	UpdatedAt   string  `json:"updatedAt"`
+	// DeferredWork is set on the wire when the server collapsed work behind this item.
+	DeferredWork *DeferredWork   `json:"deferredWork,omitempty"`
+	Raw          json.RawMessage `json:"-"`
 
 	UserMessage      *UserMessageItem      `json:"-"`
 	AssistantMessage *AssistantMessageItem `json:"-"`
@@ -55,8 +57,15 @@ type TurnItem struct {
 	Error            *ErrorItem            `json:"-"`
 	SystemNotice     *SystemNoticeItem     `json:"-"`
 	TodoList         *TodoListItem         `json:"-"`
+	CommandExecution *CommandExecutionItem `json:"-"`
 	InterruptResult  *InterruptResultItem  `json:"-"`
 	RequestRef       *RequestRefItem       `json:"-"`
+}
+
+type DeferredWork struct {
+	Cursor      string `json:"cursor"`
+	ItemCount   int    `json:"itemCount"`
+	LastOrdinal int    `json:"lastOrdinal"`
 }
 
 type UserMessageItem struct {
@@ -132,6 +141,10 @@ type TodoListItem struct {
 	Steps []PlanStep `json:"steps"`
 }
 
+type CommandExecutionItem struct {
+	Input string `json:"input"`
+}
+
 type InterruptResultItem struct {
 	Message string `json:"message"`
 }
@@ -179,6 +192,8 @@ func (t *TurnItem) UnmarshalJSON(data []byte) error {
 		out.SystemNotice, err = decodeAs[SystemNoticeItem](data)
 	case TurnItemTypeTodoList:
 		out.TodoList, err = decodeAs[TodoListItem](data)
+	case TurnItemTypeCommandExecution:
+		out.CommandExecution, err = decodeAs[CommandExecutionItem](data)
 	case TurnItemTypeRunInterruptResult:
 		out.InterruptResult, err = decodeAs[InterruptResultItem](data)
 	case TurnItemTypeUserInputRequest, TurnItemTypeSecretRequest, TurnItemTypeLinkRequest, TurnItemTypeFeedbackRequest:

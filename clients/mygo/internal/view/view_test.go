@@ -17,24 +17,69 @@ import (
 )
 
 type fakeSession struct {
-	status    session.Status
-	sidebar   []state.SidebarProject
-	selected  string
-	threads   map[string]state.ThreadState
-	thread    state.ThreadState
-	queued    []state.QueuedMessage
-	approvals []state.PendingApproval
-	selects   []string
-	retries   int
+	status     session.Status
+	actionErr  error
+	pairErr    error
+	responding map[string]bool
+	sidebar    []state.SidebarProject
+	providers  []state.SelectableProvider
+	selected   string
+	threads    map[string]state.ThreadState
+	thread     state.ThreadState
+	queued     []state.QueuedMessage
+	approvals  []state.PendingApproval
+	selects    []string
+	retries    int
+	pairs      []string
+	pairCount  uint64
+	sends      []sentMessage
+	stops      int
+	responses  []approvalResponse
+	creates    []createdThread
 }
 
-func (f *fakeSession) Status() session.Status                    { return f.status }
-func (f *fakeSession) Sidebar() []state.SidebarProject           { return f.sidebar }
-func (f *fakeSession) SelectedThreadID() string                  { return f.selected }
-func (f *fakeSession) Thread() *state.ThreadState                { return &f.thread }
-func (f *fakeSession) QueuedMessages() []state.QueuedMessage     { return f.queued }
-func (f *fakeSession) PendingApprovals() []state.PendingApproval { return f.approvals }
-func (f *fakeSession) RetryNow()                                 { f.retries++ }
+type sentMessage struct {
+	text string
+	cmd  bool
+}
+
+type approvalResponse struct{ requestID, decision string }
+
+type createdThread struct{ projectID, instanceID, model string }
+
+func (f *fakeSession) Status() session.Status                          { return f.status }
+func (f *fakeSession) ActionError() error                              { return f.actionErr }
+func (f *fakeSession) Sidebar() []state.SidebarProject                 { return f.sidebar }
+func (f *fakeSession) SelectableProviders() []state.SelectableProvider { return f.providers }
+func (f *fakeSession) PairCount() uint64                               { return f.pairCount }
+func (f *fakeSession) SelectedThreadID() string                        { return f.selected }
+func (f *fakeSession) Thread() *state.ThreadState                      { return &f.thread }
+func (f *fakeSession) QueuedMessages() []state.QueuedMessage           { return f.queued }
+func (f *fakeSession) PendingApprovals() []state.PendingApproval       { return f.approvals }
+func (f *fakeSession) RetryNow()                                       { f.retries++ }
+func (f *fakeSession) PairError() error                                { return f.pairErr }
+func (f *fakeSession) IsApprovalResponding(requestID string) bool      { return f.responding[requestID] }
+func (f *fakeSession) Stop()                                           { f.stops++ }
+
+// Pair clears the last pairing error, as the session does.
+func (f *fakeSession) Pair(link string) {
+	f.pairs = append(f.pairs, link)
+	f.pairErr = nil
+}
+
+// Send goes out only while connected, as the session's does.
+func (f *fakeSession) Send(text string, cmd bool) bool {
+	f.sends = append(f.sends, sentMessage{text, cmd})
+	return f.status == session.StatusConnected
+}
+func (f *fakeSession) RespondApproval(requestID, decision string) {
+	f.responses = append(f.responses, approvalResponse{requestID, decision})
+}
+
+func (f *fakeSession) CreateThread(projectID, instanceID, model string) string {
+	f.creates = append(f.creates, createdThread{projectID, instanceID, model})
+	return "new-thread"
+}
 
 func (f *fakeSession) SelectThread(id string) {
 	f.selects = append(f.selects, id)

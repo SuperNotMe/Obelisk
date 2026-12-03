@@ -189,7 +189,13 @@ func (s *ThreadState) applyDomainEvent(seq int64, ev t3rpc.ThreadDomainEvent) (b
 		if idx == -1 {
 			s.TurnItems = append(s.TurnItems, ti)
 		} else {
-			prevType = s.TurnItems[idx].Type
+			prev := s.TurnItems[idx]
+			prevType = prev.Type
+			// The cursor to collapsed work comes once; later updates of the item keep it
+			// (orchestrationV2Projection.ts).
+			if prev.DeferredWork != nil {
+				ti.DeferredWork = prev.DeferredWork
+			}
 			s.TurnItems[idx] = ti
 		}
 

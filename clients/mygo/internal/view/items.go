@@ -8,10 +8,20 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
+	"obelisk/clients/mygo/internal/state"
 	"obelisk/clients/mygo/internal/t3rpc"
 )
 
 var chevron = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`))
+
+var warningIcon = ui.MustParseSVG([]byte(`<svg viewBox="0 0 16 16"><path d="M8 2.5 14 13H2L8 2.5Z M8 6.5v3 M8 11.2v.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`))
+
+var defaultApprovalOptions = []t3rpc.ProviderApprovalOption{
+	{Decision: "cancel", Label: "Cancel"},
+	{Decision: "decline", Label: "Decline"},
+	{Decision: "acceptForSession", Label: "Always allow this session"},
+	{Decision: "accept", Label: "Approve"},
+}
 
 // Web titles for a pending approval without a prompt (TimelinePendingApprovalRow.tsx).
 var approvalKindTitles = map[string]string{
@@ -38,8 +48,8 @@ func (a *App) item(c *ui.Context, item t3rpc.TurnItem) {
 	case t3rpc.TurnItemTypeSystemNotice:
 		ui.Text(c, item.SystemNotice.Message).TextColor(muted).Selectable()
 	case t3rpc.TurnItemTypeApprovalRequest:
-		if a.isPendingApproval(item.ApprovalRequest.RequestID) {
-			pendingApproval(c, item.ApprovalRequest)
+		if pending, ok := a.pendingApproval(item.ApprovalRequest.RequestID); ok {
+			a.approvalCard(c, item.ApprovalRequest, pending)
 		} else {
 			summaryRow(c, itemTitle(item), statusWord(item.Status), muted)
 		}
@@ -113,20 +123,27 @@ func proposedPlan(c *ui.Context, item t3rpc.TurnItem) {
 	})
 }
 
-func (a *App) isPendingApproval(requestID string) bool {
+func (a *App) pendingApproval(requestID string) (state.PendingApproval, bool) {
 	for _, p := range a.session.PendingApprovals() {
 		if p.RequestID == requestID {
-			return true
+			return p, true
 		}
 	}
-	return false
+	return state.PendingApproval{}, false
 }
 
-func pendingApproval(c *ui.Context, req *t3rpc.ApprovalRequestItem) {
+func (a *App) approvalCard(c *ui.Context, req *t3rpc.ApprovalRequestItem, pending state.PendingApproval) {
 	t := c.Theme()
 	text := req.Prompt
 	if text == "" {
 		text = approvalTitle(req.RequestKind)
+	}
+	// A request the provider can no longer take an answer for (not_resumable) stays visible but inert,
+	// as does one answered until the server replies.
+	disabled := pending.ResponseCapability == "not_resumable" || a.session.IsApprovalResponding(pending.RequestID)
+	direct, more := splitApprovalOptions(approvalOptions(pending.Options))
+	respond := func(option t3rpc.ProviderApprovalOption) {
+		a.session.RespondApproval(pending.RequestID, option.Decision)
 	}
 	ui.Column(c).Gap(4).Padding(12, 16).Radius(t.Radius).BorderWidth(1).BorderColor(t.Warning).Children(func() {
 		ui.Text(c, text).Selectable()
@@ -135,7 +152,79 @@ func pendingApproval(c *ui.Context, req *t3rpc.ApprovalRequestItem) {
 				ui.Text(c, detail).TextColor(t.TextMuted).Selectable()
 			}
 		}
+		ui.Row(c).Gap(8).Padding(8, 0, 0, 0).Justify(ui.End).Wrap().Children(func() {
+			for _, option := range direct {
+				if approvalButton(c, option).Disabled(disabled).Clicked() {
+					respond(option)
+				}
+			}
+			if len(more) > 0 {
+				moreApprovalOptions(c, more, disabled, respond)
+			}
+		})
 	})
+}
+
+// splitApprovalOptions keeps Decline and Approve as buttons and the other answers for a menu,
+// in their order (ComposerPendingApprovalActions.tsx).
+func splitApprovalOptions(options []t3rpc.ProviderApprovalOption) (direct, more []t3rpc.ProviderApprovalOption) {
+	for _, option := range options {
+		if option.Decision == "decline" || option.Decision == "accept" {
+			direct = append(direct, option)
+		} else {
+			more = append(more, option)
+		}
+	}
+	return direct, more
+}
+
+func approvalButton(c *ui.Context, option t3rpc.ProviderApprovalOption) ui.Element {
+	button := ui.Button
+	if option.Decision == "accept" {
+		button = ui.PrimaryButton
+	}
+	if option.Warning == "" {
+		return button(c, option.Label)
+	}
+	return button(c, "").Label(option.Label).Tooltip(option.Warning).Children(func() {
+		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, warningIcon).TextColor(c.Theme().Warning)
+			ui.Text(c, option.Label)
+		})
+	})
+}
+
+// moreApprovalOptions draws its menu in the window: the system's menus take no warning icon.
+func moreApprovalOptions(c *ui.Context, options []t3rpc.ProviderApprovalOption, disabled bool, respond func(t3rpc.ProviderApprovalOption)) {
+	// Disabled goes first, so the menu button does not open in the frame the card turns inert.
+	ui.Button(c, "More").Disabled(disabled).PopoverMenuButton(func(m *ui.Menu) {
+		for _, option := range options {
+			item := m.Item(option.Label).ID(option.Decision).Disabled(disabled)
+			if option.Warning != "" {
+				item.Tooltip(option.Warning).Content(func(x ui.MenuItemContent) {
+					iconColor := x.Context.Theme().Warning
+					if x.Highlighted {
+						iconColor = x.Text
+					}
+					ui.Row(x.Context).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Icon(x.Context, warningIcon).TextColor(iconColor)
+						ui.Text(x.Context, option.Label)
+					})
+				})
+			}
+			if item.Chosen() {
+				respond(option)
+			}
+		}
+	}, ui.PopoverMenuButtonOptions{At: ui.AnchorTopEnd, Self: ui.AnchorBottomEnd})
+}
+
+// approvalOptions falls back to the web's default answers (ComposerPendingApprovalActions.tsx).
+func approvalOptions(options []t3rpc.ProviderApprovalOption) []t3rpc.ProviderApprovalOption {
+	if len(options) > 0 {
+		return options
+	}
+	return defaultApprovalOptions
 }
 
 func approvalTitle(kind string) string {

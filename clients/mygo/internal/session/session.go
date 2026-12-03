@@ -55,9 +55,9 @@ type Options struct {
 //
 // Threading rules:
 //   - UI-thread only (no locking): all getters (Status, BaseURL, TokenExpiresAt, TokenRenewable,
-//     LastError, ActionError, NextRetryAt, SelectedThreadID, Shell, Config, Thread, Sidebar,
-//     SelectableProviders, QueuedMessages, PendingApprovals) and UI actions (Pair, SelectThread,
-//     Send, Stop, RespondApproval, CreateThread).
+//     LastError, ActionError, PairError, NextRetryAt, SelectedThreadID, PairCount,
+//     IsApprovalResponding, Shell, Config, Thread, Sidebar, SelectableProviders, QueuedMessages,
+//     PendingApprovals) and UI actions (Pair, SelectThread, Send, Stop, RespondApproval, CreateThread).
 //   - Safe from any goroutine: Start, Close, RetryNow.
 type Session struct {
 	store       creds.CredentialStore
@@ -80,8 +80,10 @@ type Session struct {
 	tokenRenewable      bool
 	lastError           error
 	actionError         error
+	pairError           error
 	nextRetryAt         time.Time
 	selectedThreadID    string
+	pairCount           uint64
 	threadGen           uint64
 	shell               state.ShellState
 	config              state.ConfigState
@@ -90,6 +92,7 @@ type Session struct {
 	selectableProviders []state.SelectableProvider
 	queuedMessages      []state.QueuedMessage
 	pendingApprovals    []state.PendingApproval
+	respondingApprovals map[string]struct{}
 
 	// Shared coordination state between UI actions and network goroutines.
 	mu              sync.Mutex
@@ -98,6 +101,7 @@ type Session struct {
 	hasCreds        bool
 	dpopKey         *t3rpc.DPoPKey
 	pairGen         uint64
+	pairCancel      context.CancelFunc
 	supCancel       context.CancelFunc
 	supDone         chan struct{}
 	conn            Conn
@@ -144,7 +148,9 @@ func New(opts Options) *Session {
 		rootCtx:     rootCtx,
 		rootCancel:  rootCancel,
 		retryCh:     make(chan struct{}, 1),
-		status:      StatusUnpaired,
+		// Start loads the credentials before the session knows it is unpaired,
+		// so the first frame does not open the pairing window for a paired user.
+		status: StatusConnecting,
 	}
 }
 
@@ -232,12 +238,10 @@ func (s *Session) Close() {
 	s.wg.Wait()
 }
 
+// Pair exchanges a pairing link for credentials. A newer call cancels an older one, whose
+// late failure is dropped, so PairError only reports the pairing the user waits for.
 func (s *Session) Pair(pairingURL string) {
 	target, err := t3rpc.ParsePairingURL(pairingURL)
-	if err != nil {
-		s.postActionError(err)
-		return
-	}
 
 	s.mu.Lock()
 	if s.closed {
@@ -246,17 +250,34 @@ func (s *Session) Pair(pairingURL string) {
 	}
 	s.pairGen++
 	gen := s.pairGen
+	if s.pairCancel != nil {
+		s.pairCancel()
+		s.pairCancel = nil
+	}
+	if err != nil {
+		s.mu.Unlock()
+		s.pairError = err
+		s.notifyChange()
+		return
+	}
+	pairCtx, pairCancel := context.WithCancel(s.rootCtx)
+	s.pairCancel = pairCancel
 	s.wg.Add(1)
 	s.mu.Unlock()
 
-	s.actionError = nil
+	s.pairError = nil
 	s.notifyChange()
-
 	go func() {
 		defer s.wg.Done()
+		defer pairCancel()
+		fail := func(err error) {
+			if s.rootCtx.Err() == nil {
+				s.postPairError(gen, err)
+			}
+		}
 		key, err := t3rpc.GenerateDPoPKey()
 		if err != nil {
-			s.postActionError(err)
+			fail(err)
 			return
 		}
 		authClient := t3rpc.AuthClient{
@@ -265,18 +286,16 @@ func (s *Session) Pair(pairingURL string) {
 			Key:     key,
 			Now:     s.clock.Now,
 		}
-		exchCtx, exchCancel := context.WithTimeout(s.rootCtx, requestTimeout)
+		exchCtx, exchCancel := context.WithTimeout(pairCtx, requestTimeout)
 		tok, err := authClient.ExchangePairing(exchCtx, target.Credential, s.clientLabel)
 		exchCancel()
 		if err != nil {
-			if s.rootCtx.Err() == nil {
-				s.postActionError(err)
-			}
+			fail(err)
 			return
 		}
 		jwk, err := key.MarshalJWK()
 		if err != nil {
-			s.postActionError(err)
+			fail(err)
 			return
 		}
 		nextCreds := creds.Credentials{
@@ -303,7 +322,7 @@ func (s *Session) Pair(pairingURL string) {
 		if oldDone != nil {
 			select {
 			case <-oldDone:
-			case <-s.rootCtx.Done():
+			case <-pairCtx.Done():
 				return
 			}
 		}
@@ -335,8 +354,10 @@ func (s *Session) Pair(pairingURL string) {
 			s.tokenExpiresAt = nextCreds.ExpiresAt
 			s.tokenRenewable = nextCreds.Renewable
 			s.lastError = nil
+			// Pairing worked; the dialog closes, and the composer tells that it will not last a restart.
 			s.actionError = saveErr
 			s.nextRetryAt = time.Time{}
+			s.pairCount++
 			if baseChanged {
 				s.shell = state.ShellState{}
 				s.config = state.ConfigState{}
@@ -345,6 +366,7 @@ func (s *Session) Pair(pairingURL string) {
 				s.selectableProviders = nil
 				s.queuedMessages = nil
 				s.pendingApprovals = nil
+				s.respondingApprovals = nil
 				s.selectedThreadID = ""
 				s.threadGen++
 			}
@@ -372,8 +394,10 @@ func (s *Session) TokenExpiresAt() time.Time                       { return s.to
 func (s *Session) TokenRenewable() bool                            { return s.tokenRenewable }
 func (s *Session) LastError() error                                { return s.lastError }
 func (s *Session) ActionError() error                              { return s.actionError }
+func (s *Session) PairError() error                                { return s.pairError }
 func (s *Session) NextRetryAt() time.Time                          { return s.nextRetryAt }
 func (s *Session) SelectedThreadID() string                        { return s.selectedThreadID }
+func (s *Session) PairCount() uint64                               { return s.pairCount }
 func (s *Session) Shell() *state.ShellState                        { return &s.shell }
 func (s *Session) Config() *state.ConfigState                      { return &s.config }
 func (s *Session) Thread() *state.ThreadState                      { return &s.thread }
@@ -718,6 +742,19 @@ func (s *Session) setStatus(status Status, lastErr error, nextRetryAt time.Time)
 		s.lastError = lastErr
 		s.nextRetryAt = nextRetryAt
 		s.notifyChange()
+	})
+}
+
+// postPairError reports a failure of pairing gen unless a newer Pair took its place.
+func (s *Session) postPairError(gen uint64, err error) {
+	s.postUI(func() {
+		s.mu.Lock()
+		current := s.pairGen == gen
+		s.mu.Unlock()
+		if current {
+			s.pairError = err
+			s.notifyChange()
+		}
 	})
 }
 

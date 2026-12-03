@@ -138,6 +138,25 @@ func (e *RPCError) Error() string {
 	return fmt.Sprintf("rpc %s (id=%s) failed: %s", e.Method, e.RequestID, strings.Join(parts, "; "))
 }
 
+// Message returns the server's message for the first failure, for people to read, or "" without one.
+func (e *RPCError) Message() string {
+	if e == nil {
+		return ""
+	}
+	for _, c := range e.Cause {
+		if c.Tag != "Fail" {
+			continue
+		}
+		var failure struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(c.Error, &failure) == nil && failure.Message != "" {
+			return failure.Message
+		}
+	}
+	return ""
+}
+
 func compactJSON(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {

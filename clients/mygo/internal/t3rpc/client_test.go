@@ -834,3 +834,33 @@ func TestDefectFailsInFlightRequestsKeepsConnection(t *testing.T) {
 		t.Fatalf("unexpected probe result after Defect: %+v", probe)
 	}
 }
+
+func TestRPCErrorMessageIsTheServersFirstFailureMessage(t *testing.T) {
+	err := &RPCError{Method: "projects.ensureScratch", RequestID: "3", Cause: []CauseEntry{
+		{Tag: "Interrupt"},
+		{Tag: "Fail", Error: json.RawMessage(`{"_tag":"OrchestrationDispatchCommandError","message":"Threads without a project are off"}`)},
+	}}
+	if got := err.Message(); got != "Threads without a project are off" {
+		t.Errorf("Message() = %q", got)
+	}
+	if !strings.Contains(err.Error(), "OrchestrationDispatchCommandError") {
+		t.Errorf("Error() lost the failure details: %q", err.Error())
+	}
+	if got := (&RPCError{Cause: []CauseEntry{{Tag: "Die", Defect: json.RawMessage(`"boom"`)}}}).Message(); got != "" {
+		t.Errorf("Message() without a failure message = %q, want empty", got)
+	}
+}
+
+func TestRPCErrorMessageSkipsFailuresWithoutOne(t *testing.T) {
+	var nilErr *RPCError
+	if got := nilErr.Message(); got != "" {
+		t.Errorf("nil Message() = %q, want empty", got)
+	}
+	err := &RPCError{Cause: []CauseEntry{
+		{Tag: "Fail", Error: json.RawMessage(`{"_tag":"Unknown"}`)},
+		{Tag: "Fail", Error: json.RawMessage(`{"_tag":"OrchestrationDispatchCommandError","message":"Thread is archived"}`)},
+	}}
+	if got := err.Message(); got != "Thread is archived" {
+		t.Errorf("Message() = %q, want the later failure's message", got)
+	}
+}

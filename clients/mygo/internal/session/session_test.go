@@ -257,8 +257,11 @@ type fakeConn struct {
 	dispatchErr  error
 	blockCmd     chan struct{}
 	threadSubErr func(t3rpc.SubscribeThreadInput) error
-	scratchCalls atomic.Int32
-	scratchID    string
+	// threadPreload fills each new thread stream before the session reads it, so the items arrive in one batch.
+	threadPreload []t3rpc.ThreadStreamItem
+	scratchCalls  atomic.Int32
+	scratchID     string
+	scratchErr    error
 }
 
 func newFakeConn() *fakeConn {
@@ -298,6 +301,7 @@ func (c *fakeConn) SubscribeThread(ctx context.Context, input t3rpc.SubscribeThr
 	}
 	c.mu.Lock()
 	errFn := c.threadSubErr
+	preload := c.threadPreload
 	c.mu.Unlock()
 	if errFn != nil {
 		if err := errFn(input); err != nil {
@@ -306,6 +310,7 @@ func (c *fakeConn) SubscribeThread(ctx context.Context, input t3rpc.SubscribeThr
 		}
 	}
 	st := newFakeStream[t3rpc.ThreadStreamItem]()
+	st.Push(preload...)
 	context.AfterFunc(ctx, func() { _ = st.Close() })
 	c.threadSubs <- threadSubCall{Input: input, Stream: st}
 	return st, nil
@@ -338,6 +343,9 @@ func (c *fakeConn) EnsureScratchProject(ctx context.Context) (t3rpc.EnsureScratc
 		return t3rpc.EnsureScratchProjectResult{}, ctx.Err()
 	}
 	c.scratchCalls.Add(1)
+	if c.scratchErr != nil {
+		return t3rpc.EnsureScratchProjectResult{}, c.scratchErr
+	}
 	return t3rpc.EnsureScratchProjectResult{ProjectID: c.scratchID}, nil
 }
 
@@ -1432,6 +1440,26 @@ func TestSessionDecodeAndApplyErrorBackoffCapAndReset(t *testing.T) {
 		15 * time.Second,
 		15 * time.Second,
 	}
+	// A snapshot and a corrupt event in one batch is an Apply error; preloading keeps them in one batch.
+	applyErrorBatch := []t3rpc.ThreadStreamItem{
+		{
+			Kind:             "snapshot",
+			SnapshotSequence: 10,
+			Projection: &t3rpc.ThreadProjection{
+				Thread:           t3rpc.ThreadSummary{ID: "th-1", Title: "Snap"},
+				VisibleTurnItems: []t3rpc.ProjectedTurnItem{},
+			},
+		},
+		{
+			Kind:     "event",
+			Sequence: 11,
+			Event: &t3rpc.ThreadDomainEvent{
+				ThreadID: "th-1",
+				Type:     "turn-item.updated",
+				Payload:  json.RawMessage(`{corrupt`),
+			},
+		},
+	}
 	var lastSub threadSubCall
 	for i, want := range wantDelays {
 		gotDelay := waitTimerWithUI(t, ui, clk)
@@ -1441,32 +1469,17 @@ func TestSessionDecodeAndApplyErrorBackoffCapAndReset(t *testing.T) {
 		if sess.Thread().Loaded {
 			t.Fatalf("expected ThreadState reset after decode/Apply error at step %d", i)
 		}
+		// Every resubscribe but the last fails again, driving backoff to the 15s cap.
+		conn.mu.Lock()
+		conn.threadPreload = nil
+		if i < len(wantDelays)-1 {
+			conn.threadPreload = applyErrorBatch
+		}
+		conn.mu.Unlock()
 		clk.Advance(want)
 		lastSub = waitRecvWithUI(t, ui, conn.threadSubs, "resubscribe after decode/Apply error")
 		if lastSub.Input.AfterSequence != nil {
 			t.Fatalf("resubscribe[%d] unexpectedly sent AfterSequence=%v", i, *lastSub.Input.AfterSequence)
-		}
-		if i < len(wantDelays)-1 {
-			// Feed an Apply error (corrupt event payload) to drive backoff all the way to the 15s cap.
-			lastSub.Stream.Push(
-				t3rpc.ThreadStreamItem{
-					Kind:             "snapshot",
-					SnapshotSequence: 10,
-					Projection: &t3rpc.ThreadProjection{
-						Thread:           t3rpc.ThreadSummary{ID: "th-1", Title: "Snap"},
-						VisibleTurnItems: []t3rpc.ProjectedTurnItem{},
-					},
-				},
-				t3rpc.ThreadStreamItem{
-					Kind:     "event",
-					Sequence: 11,
-					Event: &t3rpc.ThreadDomainEvent{
-						ThreadID: "th-1",
-						Type:     "turn-item.updated",
-						Payload:  json.RawMessage(`{corrupt`),
-					},
-				},
-			)
 		}
 	}
 
@@ -1656,6 +1669,15 @@ func (b *blockingStore) Load() (creds.Credentials, error) {
 	close(b.loading)
 	<-b.release
 	return b.memStore.Load()
+}
+
+// The view opens the pairing window as the status turns unpaired, so a new session must not start there.
+func TestNewSessionIsConnectingUntilStartKnowsBetter(t *testing.T) {
+	sess := New(Options{Store: &memStore{}, Post: func(fn func()) { fn() }})
+	defer sess.Close()
+	if got := sess.Status(); got != StatusConnecting {
+		t.Fatalf("status before Start = %q, want %q", got, StatusConnecting)
+	}
 }
 
 func TestSessionStartWithoutCredentialsIsUnpaired(t *testing.T) {
@@ -1858,12 +1880,23 @@ func TestSessionPairAndUserActions(t *testing.T) {
 	sess.Start()
 	ui.WaitUntil(t, func() bool { return sess.Status() == StatusUnpaired })
 
+	sess.Pair("not a pairing link")
+	if sess.PairError() == nil {
+		t.Fatal("a bad link reports no pairing error")
+	}
+	if n := sess.PairCount(); n != 0 {
+		t.Fatalf("PairCount after a bad link = %d, want 0", n)
+	}
+
 	sess.Pair("http://127.0.0.1:13773/pair#token=one-time-pair")
 	auth := waitRecv(t, dialedAuth, "dial after Pair")
 	if auth.BaseURL != "http://127.0.0.1:13773" || auth.AccessToken != issuedTok || auth.DPoPKey == nil {
 		t.Fatalf("unexpected AuthConfig after Pair: %+v", auth)
 	}
 	ui.WaitUntil(t, func() bool { return sess.Status() == StatusConnected })
+	if n := sess.PairCount(); n != 1 || sess.PairError() != nil {
+		t.Fatalf("after pairing: PairCount %d, PairError %v; want 1 and none", n, sess.PairError())
+	}
 
 	saved, saves := store.Snapshot()
 	if saves != 1 || saved.AccessToken != issuedTok || !saved.Renewable {
@@ -1967,4 +2000,317 @@ func TestSessionPairAndUserActions(t *testing.T) {
 	sess.Stop()
 	conn.Drop(errors.New("socket dropped mid-command"))
 	ui.WaitUntil(t, func() bool { return sess.ActionError() != nil })
+}
+
+// connectedSession starts a session on stored credentials whose first dial reaches conn;
+// later dials fail, so a dropped conn leaves it reconnecting.
+func connectedSession(t *testing.T, conn *fakeConn) (*Session, *uiRunner) {
+	t.Helper()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	store := &memStore{}
+	_ = store.Save(makeTestCreds(t, "http://127.0.0.1:13773", false, now.Add(time.Hour)))
+	ui := newUIRunner()
+	var dials atomic.Int32
+	sess := New(Options{
+		Store: store,
+		Post:  ui.Post,
+		Clock: newFakeClock(now),
+		Dial: func(ctx context.Context, auth t3rpc.AuthConfig) (Conn, error) {
+			if dials.Add(1) == 1 {
+				return conn, nil
+			}
+			return nil, errors.New("offline")
+		},
+	})
+	t.Cleanup(sess.Close)
+	sess.Start()
+	ui.WaitUntil(t, func() bool { return sess.Status() == StatusConnected })
+	return sess, ui
+}
+
+func loadThread(t *testing.T, sess *Session, ui *uiRunner, conn *fakeConn, id string, items ...t3rpc.ThreadStreamItem) {
+	t.Helper()
+	sess.SelectThread(id)
+	sub := waitRecv(t, conn.threadSubs, "thread sub "+id)
+	sub.Stream.Push(t3rpc.ThreadStreamItem{
+		Kind:             "snapshot",
+		SnapshotSequence: 1,
+		Projection:       &t3rpc.ThreadProjection{Thread: t3rpc.ThreadSummary{ID: id}, VisibleTurnItems: []t3rpc.ProjectedTurnItem{}},
+	})
+	sub.Stream.Push(items...)
+	ui.WaitUntil(t, func() bool { return sess.Thread().Loaded && sess.Thread().Sequence == int64(1+len(items)) })
+}
+
+func blockCommands(conn *fakeConn) chan struct{} {
+	block := make(chan struct{})
+	conn.mu.Lock()
+	conn.blockCmd = block
+	conn.mu.Unlock()
+	return block
+}
+
+func TestRespondApprovalHoldsTheRequestUntilTheServerReplies(t *testing.T) {
+	conn := newFakeConn()
+	sess, ui := connectedSession(t, conn)
+	loadThread(t, sess, ui, conn, "th-1")
+	block := blockCommands(conn)
+
+	sess.RespondApproval("req-1", "accept")
+	if !sess.IsApprovalResponding("req-1") {
+		t.Fatal("an answer in flight is not held")
+	}
+	sess.RespondApproval("req-1", "decline")
+	sess.SelectThread("th-2")
+	if !sess.IsApprovalResponding("req-1") {
+		t.Fatal("switching threads dropped the answer in flight")
+	}
+
+	close(block)
+	cmd := waitRecv(t, conn.commands, "runtime-request.respond").(t3rpc.RuntimeRequestRespondCommand)
+	if cmd.RequestID != "req-1" || cmd.Decision != "accept" {
+		t.Fatalf("unexpected answer: %+v", cmd)
+	}
+	ui.WaitUntil(t, func() bool { return !sess.IsApprovalResponding("req-1") })
+	sess.Close() // waits for every command in flight
+	select {
+	case extra := <-conn.commands:
+		t.Fatalf("a second answer to an answered request went out: %+v", extra)
+	default:
+	}
+}
+
+func TestRespondApprovalLetsGoWhenTheCallFails(t *testing.T) {
+	conn := newFakeConn()
+	sess, ui := connectedSession(t, conn)
+	loadThread(t, sess, ui, conn, "th-1")
+	conn.mu.Lock()
+	conn.dispatchErr = errors.New("rejected")
+	conn.mu.Unlock()
+
+	sess.RespondApproval("req-1", "accept")
+	ui.WaitUntil(t, func() bool { return !sess.IsApprovalResponding("req-1") && sess.ActionError() != nil })
+}
+
+func TestRespondApprovalLetsGoWhenTheConnectionDrops(t *testing.T) {
+	conn := newFakeConn()
+	sess, ui := connectedSession(t, conn)
+	loadThread(t, sess, ui, conn, "th-1")
+	blockCommands(conn)
+
+	sess.RespondApproval("req-1", "accept")
+	conn.Drop(errors.New("socket dropped"))
+	ui.WaitUntil(t, func() bool { return !sess.IsApprovalResponding("req-1") })
+	ui.WaitUntil(t, func() bool { return sess.Status() == StatusReconnecting })
+
+	sess.RespondApproval("req-2", "accept")
+	if sess.IsApprovalResponding("req-2") {
+		t.Fatal("an answer without a connection is held")
+	}
+	ui.WaitUntil(t, func() bool { return errors.Is(sess.ActionError(), ErrNotConnected) })
+}
+
+func TestRespondApprovalIsForgottenOnAnotherServer(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	store := &memStore{}
+	_ = store.Save(makeTestCreds(t, "http://127.0.0.1:13773", false, now.Add(time.Hour)))
+	ui := newUIRunner()
+	conn1, conn2 := newFakeConn(), newFakeConn()
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, t3rpc.AccessTokenResponse{
+			AccessToken:     makeSessionToken(false, now.Add(2*time.Hour)),
+			IssuedTokenType: t3rpc.AccessTokenType,
+			TokenType:       "DPoP",
+			ExpiresIn:       3600,
+		}), nil
+	})}
+	sess := New(Options{
+		Store: store, Post: ui.Post, Clock: newFakeClock(now), HTTPClient: httpClient,
+		Dial: func(ctx context.Context, auth t3rpc.AuthConfig) (Conn, error) {
+			if auth.BaseURL == "http://127.0.0.1:13773" {
+				return conn1, nil
+			}
+			return conn2, nil
+		},
+	})
+	defer sess.Close()
+	sess.Start()
+	ui.WaitUntil(t, func() bool { return sess.Status() == StatusConnected })
+	loadThread(t, sess, ui, conn1, "th-1")
+	blockCommands(conn1)
+	sess.RespondApproval("req-1", "accept")
+
+	sess.Pair("http://127.0.0.1:14000/pair#token=new-server")
+	ui.WaitUntil(t, func() bool { return sess.BaseURL() == "http://127.0.0.1:14000" })
+	if sess.IsApprovalResponding("req-1") {
+		t.Fatal("an answer to the old server is still held")
+	}
+}
+
+func TestNewerPairCancelsTheOlderAndDropsItsFailure(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	ui := newUIRunner()
+	conn := newFakeConn()
+	firstCancelled := make(chan struct{})
+	releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:13773" {
+			<-r.Context().Done()
+			close(firstCancelled)
+			<-releaseFirst
+			return jsonResponse(http.StatusUnauthorized, map[string]string{"error": "invalid_grant"}), nil
+		}
+		<-releaseSecond
+		return jsonResponse(http.StatusOK, t3rpc.AccessTokenResponse{
+			AccessToken:     makeSessionToken(true, now.Add(time.Hour)),
+			IssuedTokenType: t3rpc.AccessTokenType,
+			TokenType:       "DPoP",
+			ExpiresIn:       3600,
+		}), nil
+	})}
+	sess := New(Options{
+		Store: &memStore{}, Post: ui.Post, Clock: newFakeClock(now), HTTPClient: httpClient,
+		Dial: func(ctx context.Context, auth t3rpc.AuthConfig) (Conn, error) { return conn, nil },
+	})
+
+	sess.Pair("http://127.0.0.1:13773/pair#token=first")
+	sess.Pair("http://127.0.0.1:14000/pair#token=second")
+	waitRecv(t, firstCancelled, "first exchange cancelled")
+	close(releaseSecond)
+	ui.WaitUntil(t, func() bool { return sess.Status() == StatusConnected && sess.PairCount() == 1 })
+
+	// The older exchange fails after the newer one paired; Close waits for it to end.
+	close(releaseFirst)
+	sess.Close()
+	ui.Drain()
+	if err := sess.PairError(); err != nil {
+		t.Errorf("the cancelled pairing reported %v", err)
+	}
+	if sess.BaseURL() != "http://127.0.0.1:14000" {
+		t.Errorf("paired with %q, want the newer link's server", sess.BaseURL())
+	}
+}
+
+func TestPairErrorLeavesActionErrorAlone(t *testing.T) {
+	conn := newFakeConn()
+	sess, ui := connectedSession(t, conn)
+	sess.Stop() // no thread: an action error
+	ui.WaitUntil(t, func() bool { return sess.ActionError() != nil })
+
+	sess.Pair("not a pairing link")
+	if sess.PairError() == nil {
+		t.Fatal("a bad link reports no pairing error")
+	}
+	if !errors.Is(sess.ActionError(), ErrNoThread) {
+		t.Errorf("pairing replaced the action error with %v", sess.ActionError())
+	}
+}
+
+func TestSendQueuesWhenTheActiveRunCannotSteer(t *testing.T) {
+	conn := newFakeConn()
+	sess, ui := connectedSession(t, conn)
+	loadThread(t, sess, ui, conn, "th-1",
+		t3rpc.ThreadStreamItem{Kind: "event", Sequence: 2, Event: &t3rpc.ThreadDomainEvent{
+			ThreadID: "th-1",
+			Type:     "provider-session.attached",
+			Payload:  json.RawMessage(`{"id":"ps-1","status":"running","capabilities":{"turns":{"supportsActiveSteering":false,"supportsInterrupt":false}}}`),
+		}},
+		t3rpc.ThreadStreamItem{Kind: "event", Sequence: 3, Event: &t3rpc.ThreadDomainEvent{
+			ThreadID: "th-1",
+			Type:     "run.created",
+			Payload:  json.RawMessage(`{"id":"r1","threadId":"th-1","ordinal":1,"status":"running"}`),
+		}},
+	)
+	if !sess.Thread().IsRunning() || sess.Thread().CanSteer() {
+		t.Fatalf("thread running %v, can steer %v; want running without steering", sess.Thread().IsRunning(), sess.Thread().CanSteer())
+	}
+	if !sess.Send("after this", false) {
+		t.Fatal("Send reported a message that went out as not sent")
+	}
+	cmd := waitRecv(t, conn.commands, "queued Send").(t3rpc.MessageDispatchCommand)
+	if cmd.DispatchMode.Type != t3rpc.DispatchModeQueueAfterActive || cmd.DeliveryIntent != "" {
+		t.Fatalf("Enter on a run that cannot steer sent %+v, want queue_after_active without deliveryIntent", cmd)
+	}
+}
+
+func TestSendReportsAMessageThatDidNotGoOut(t *testing.T) {
+	conn := newFakeConn()
+	sess, ui := connectedSession(t, conn)
+	if sess.Send("no thread", false) {
+		t.Error("Send without a thread reported the message sent")
+	}
+	loadThread(t, sess, ui, conn, "th-1")
+	conn.Drop(errors.New("socket dropped"))
+	ui.WaitUntil(t, func() bool { return sess.Status() == StatusReconnecting })
+	if sess.Send("offline", false) {
+		t.Error("Send without a connection reported the message sent")
+	}
+}
+
+func TestCreateThreadInAProjectSkipsTheScratchProject(t *testing.T) {
+	conn := newFakeConn()
+	sess, ui := connectedSession(t, conn)
+	threadID := sess.CreateThread("p-1", "codex", "gpt-5")
+	cmd := waitRecv(t, conn.commands, "thread.create").(t3rpc.ThreadCreateCommand)
+	if cmd.ProjectID != "p-1" || conn.scratchCalls.Load() != 0 {
+		t.Fatalf("project %q with %d scratch calls; want p-1 and none", cmd.ProjectID, conn.scratchCalls.Load())
+	}
+	ui.WaitUntil(t, func() bool { return sess.SelectedThreadID() == threadID })
+}
+
+func TestCreateThreadReportsAScratchFailureAndSelectsNothing(t *testing.T) {
+	conn := newFakeConn()
+	conn.scratchErr = errors.New("threads without a project are off")
+	sess, ui := connectedSession(t, conn)
+	sess.CreateThread("", "codex", "gpt-5")
+	ui.WaitUntil(t, func() bool { return sess.ActionError() != nil })
+	if !errors.Is(sess.ActionError(), conn.scratchErr) {
+		t.Errorf("ActionError = %v, want the scratch failure", sess.ActionError())
+	}
+	if sess.SelectedThreadID() != "" {
+		t.Errorf("a thread that was not created is selected: %q", sess.SelectedThreadID())
+	}
+	select {
+	case cmd := <-conn.commands:
+		t.Errorf("thread.create went out without a project: %+v", cmd)
+	default:
+	}
+}
+
+// A pairing a newer Pair replaced reports nothing, even if its failure comes late.
+func TestPairErrorOnlyComesFromTheLatestPairing(t *testing.T) {
+	ui := newUIRunner()
+	block := make(chan struct{})
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-block
+		return nil, r.Context().Err()
+	})}
+	sess := New(Options{Store: &memStore{}, Post: ui.Post, HTTPClient: httpClient})
+	defer sess.Close()
+	defer close(block) // first: Close waits for the exchanges it holds
+
+	sess.Pair("http://127.0.0.1:13773/pair#token=first")
+	staleGen := sess.pairGen
+	sess.Pair("http://127.0.0.1:13773/pair#token=second")
+	sess.postPairError(staleGen, errors.New("stale"))
+	ui.Drain()
+	if err := sess.PairError(); err != nil {
+		t.Fatalf("a replaced pairing reported %v", err)
+	}
+	sess.postPairError(sess.pairGen, errors.New("current"))
+	ui.WaitUntil(t, func() bool { return sess.PairError() != nil })
+}
+
+func TestRefusedPairingIsAPairError(t *testing.T) {
+	ui := newUIRunner()
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusUnauthorized, map[string]string{"error": "invalid_grant"}), nil
+	})}
+	sess := New(Options{Store: &memStore{}, Post: ui.Post, HTTPClient: httpClient})
+	defer sess.Close()
+
+	sess.Pair("http://127.0.0.1:13773/pair#token=used")
+	ui.WaitUntil(t, func() bool { return sess.PairError() != nil })
+	if sess.ActionError() != nil {
+		t.Errorf("a refused pairing also set ActionError %v", sess.ActionError())
+	}
 }
