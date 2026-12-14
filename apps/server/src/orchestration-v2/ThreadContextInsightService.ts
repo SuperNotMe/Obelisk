@@ -146,6 +146,134 @@ function stringifyUnknown(value: unknown): string {
   }
 }
 
+interface ExtractedToolImage {
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly name: string;
+}
+
+const DATA_IMAGE_URI_PATTERN = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]{64,})/gu;
+
+function estimateBase64DecodedBytes(base64: string): number {
+  const compact = base64.replace(/\s+/gu, "");
+  if (compact.length === 0) return 0;
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeEmbeddedImageValue(
+  value: unknown,
+  fallbackName: string,
+  images: Array<ExtractedToolImage>,
+  depth: number,
+): { readonly value: unknown; readonly mutated: boolean } {
+  if (depth > 8 || value === null || value === undefined) {
+    return { value, mutated: false };
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (
+      (trimmed.startsWith("{") || trimmed.startsWith("[")) &&
+      (trimmed.includes("base64") || trimmed.includes('"image"') || trimmed.includes("image/"))
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(value);
+        const sanitized = sanitizeEmbeddedImageValue(parsed, fallbackName, images, depth + 1);
+        if (sanitized.mutated) {
+          return { value: sanitized.value, mutated: true };
+        }
+      } catch {
+        // Fall through to data-URI scan.
+      }
+    }
+    if (!value.includes("data:image/")) {
+      return { value, mutated: false };
+    }
+    let mutated = false;
+    const replaced = value.replace(
+      DATA_IMAGE_URI_PATTERN,
+      (_match, mimeType: string, payload: string) => {
+        mutated = true;
+        const sizeBytes = estimateBase64DecodedBytes(payload);
+        images.push({ mimeType, sizeBytes, name: fallbackName });
+        return `[image: ${mimeType}, ${formatBytes(sizeBytes)}]`;
+      },
+    );
+    return { value: replaced, mutated };
+  }
+  if (Array.isArray(value)) {
+    let mutated = false;
+    const next = value.map((entry) => {
+      const sanitized = sanitizeEmbeddedImageValue(entry, fallbackName, images, depth + 1);
+      if (sanitized.mutated) mutated = true;
+      return sanitized.value;
+    });
+    return mutated ? { value: next, mutated: true } : { value, mutated: false };
+  }
+  if (isRecordObject(value)) {
+    // MCP image content block: { type: "image", mimeType, data }
+    if (value.type === "image" && typeof value.data === "string" && value.data.length >= 64) {
+      const mimeType = typeof value.mimeType === "string" ? value.mimeType : "image/png";
+      const sizeBytes = estimateBase64DecodedBytes(value.data);
+      images.push({ mimeType, sizeBytes, name: fallbackName });
+      return {
+        value: {
+          type: "image",
+          mimeType,
+          size: formatBytes(sizeBytes),
+        },
+        mutated: true,
+      };
+    }
+    // Anthropic SDK image block: { type: "image", source: { type: "base64", media_type, data } }
+    if (
+      value.type === "image" &&
+      isRecordObject(value.source) &&
+      value.source.type === "base64" &&
+      typeof value.source.data === "string" &&
+      value.source.data.length >= 64
+    ) {
+      const mimeType =
+        typeof value.source.media_type === "string" ? value.source.media_type : "image/png";
+      const sizeBytes = estimateBase64DecodedBytes(value.source.data);
+      images.push({ mimeType, sizeBytes, name: fallbackName });
+      return {
+        value: {
+          type: "image",
+          mimeType,
+          size: formatBytes(sizeBytes),
+        },
+        mutated: true,
+      };
+    }
+    let mutated = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      const sanitized = sanitizeEmbeddedImageValue(entry, fallbackName, images, depth + 1);
+      if (sanitized.mutated) mutated = true;
+      next[key] = sanitized.value;
+    }
+    return mutated ? { value: next, mutated: true } : { value, mutated: false };
+  }
+  return { value, mutated: false };
+}
+
+function sanitizeToolValueAndExtractImages(
+  value: unknown,
+  fallbackName: string,
+): { readonly text: string; readonly images: ReadonlyArray<ExtractedToolImage> } {
+  const images: Array<ExtractedToolImage> = [];
+  const sanitized = sanitizeEmbeddedImageValue(value, fallbackName, images, 0);
+  return {
+    text: stringifyUnknown(sanitized.mutated ? sanitized.value : value),
+    images,
+  };
+}
+
 function estimateImageTokens(sizeBytes: number): number {
   if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return 85;
   return Math.max(85, Math.min(4_000, Math.round(sizeBytes / 750)));
@@ -700,8 +828,11 @@ function buildMessageParts(input: {
       }
 
       case "dynamic_tool": {
-        const inputText = stringifyUnknown(item.input);
-        const outputText = stringifyUnknown(item.output);
+        const toolLabel = item.title ?? item.toolName ?? "Tool call";
+        const sanitizedInput = sanitizeToolValueAndExtractImages(item.input, `${toolLabel} input`);
+        const sanitizedOutput = sanitizeToolValueAndExtractImages(item.output, toolLabel);
+        const inputText = sanitizedInput.text;
+        const outputText = sanitizedOutput.text;
         const isFailure = item.status === "failed";
         const part = makeSectionsPart({
           partId: `item:${item.id}`,
@@ -709,7 +840,7 @@ function buildMessageParts(input: {
           wire: item.toolName ? `tool.${item.toolName}` : "tool.dynamic_tool",
           role: "tool",
           cat: "codemode",
-          title: item.title ?? item.toolName ?? "Tool call",
+          title: toolLabel,
           sections: [
             { id: "input", label: "Input", text: inputText },
             ...(isFailure
@@ -722,6 +853,41 @@ function buildMessageParts(input: {
         codemodeInputTokens += estimateContextTokens(inputText);
         codemodeTotalTokens += part.estTokens;
         parts.push(part);
+
+        const extractedImages = [...sanitizedInput.images, ...sanitizedOutput.images];
+        for (const [imgIdx, img] of extractedImages.entries()) {
+          mediaImageCount += 1;
+          mediaTotalBytes += img.sizeBytes;
+          const previewSkippedReason =
+            img.sizeBytes > MAX_IMAGE_PREVIEW_BYTES ? "Preview skipped (over 4 MB)" : undefined;
+          const imageMeta = formatBytes(img.sizeBytes);
+          const imageName = extractedImages.length > 1 ? `${img.name} #${imgIdx + 1}` : img.name;
+          parts.push(
+            makeTextPart({
+              partId: `media:${item.id}:${imgIdx}`,
+              slot: "messages",
+              wire: item.toolName ? `tool.${item.toolName}.image` : "tool.dynamic_tool.image",
+              role: "tool",
+              cat: "media",
+              title: imageName,
+              text: `${imageName} (${img.mimeType}, ${imageMeta})`,
+              estTokens: estimateImageTokens(img.sizeBytes),
+              meta: imageMeta,
+              media: [
+                {
+                  name: imageName,
+                  mimeType: img.mimeType,
+                  sizeBytes: img.sizeBytes,
+                  assetUrl: null,
+                  isImage: true,
+                  ...(previewSkippedReason === undefined ? {} : { previewSkippedReason }),
+                },
+              ],
+              providerTurnId: item.providerTurnId,
+              runId: item.runId,
+            }),
+          );
+        }
         break;
       }
 

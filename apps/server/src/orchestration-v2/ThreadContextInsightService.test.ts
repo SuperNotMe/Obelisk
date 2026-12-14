@@ -888,4 +888,149 @@ describe("ThreadContextInsightService", () => {
         expect(storeReads).toBe(4);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "extracts embedded base64 images from dynamic_tool outputs into media instead of counting base64 as text",
+    () =>
+      Effect.gen(function* () {
+        const ptId = ProviderThreadId.make("pt-img-tool");
+        const runId = RunId.make("run-img-tool");
+        const attemptId = RunAttemptId.make("att-img-tool");
+        const turnId = ProviderTurnId.make("turn-img-tool");
+        const fakeBase64 = "A".repeat(400_000); // ~300 KiB decoded; as raw text would be >105k tokens.
+        const mcpOutputJson = JSON.stringify({
+          content: [
+            { type: "image", mimeType: "image/png", data: fakeBase64 },
+            { type: "text", text: "Snapshot captured" },
+          ],
+        });
+
+        const records: FixtureRecords = {
+          thread: makeThread({
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            activeProviderThreadId: ptId,
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("antigravity"),
+              model: "gemini-4-neon",
+            },
+          }),
+          providerThreads: [
+            makeProviderThread({
+              id: ptId,
+              driver: ProviderDriverKind.make("antigravity"),
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              contextUsage: { usedTokens: 25_000, maxTokens: 1_048_576 },
+            }),
+          ],
+          providerTurns: [
+            {
+              id: turnId,
+              providerThreadId: ptId,
+              nodeId: NODE_ID,
+              runAttemptId: attemptId,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: T0,
+              completedAt: T1,
+              tokenUsage: {
+                usedTokens: 25_000,
+                maxTokens: 1_048_576,
+                inputTokens: 24_500,
+                cachedInputTokens: 20_000,
+                outputTokens: 500,
+                updatedAt: DateTime.formatIso(T1),
+              },
+            },
+          ],
+          turnItems: [
+            {
+              id: TurnItemId.make("item-preview-snap"),
+              threadId: THREAD_ID,
+              runId,
+              nodeId: NODE_ID,
+              providerThreadId: ptId,
+              providerTurnId: turnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: "preview_snapshot",
+              startedAt: T0,
+              completedAt: T1,
+              updatedAt: T1,
+              type: "dynamic_tool",
+              toolName: "t3-code.preview_snapshot",
+              input: { includeImage: true },
+              output: mcpOutputJson,
+            },
+          ],
+          messages: [],
+          runs: [
+            {
+              id: runId,
+              threadId: THREAD_ID,
+              ordinal: 1,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("antigravity"),
+                model: "gemini-4-neon",
+              },
+              providerThreadId: ptId,
+              userMessageId: MessageId.make("msg-snap"),
+              rootNodeId: NODE_ID,
+              activeAttemptId: attemptId,
+              status: "completed",
+              requestedAt: T0,
+              startedAt: T0,
+              completedAt: T1,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          attempts: [
+            {
+              id: attemptId,
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId: NODE_ID,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              providerThreadId: ptId,
+              providerTurnId: turnId,
+              reason: "initial",
+              status: "completed",
+              startedAt: T0,
+              completedAt: T1,
+            },
+          ],
+        };
+
+        const service = yield* ThreadContextInsightService.ThreadContextInsightService.pipe(
+          Effect.provide(
+            makeServiceLayer({
+              records,
+              providers: [makeServerProvider("antigravity", "antigravity")],
+            }),
+          ),
+        );
+
+        const snapshot = yield* service.getThreadContextInsight({ threadId: THREAD_ID });
+        expect(snapshot.reconcile.kind).toBe("under");
+        const codemodeBucket = snapshot.buckets.find((b) => b.id === "codemode")!;
+        expect(codemodeBucket.estTokens).toBeLessThan(200);
+        const mediaBucket = snapshot.buckets.find((b) => b.id === "media")!;
+        expect(mediaBucket.count).toBe(1);
+        expect(mediaBucket.estTokens).toBeGreaterThanOrEqual(300);
+        expect(mediaBucket.estTokens).toBeLessThanOrEqual(500);
+        expect(snapshot.mediaSummary).toEqual({ count: 1, totalBytes: 300_000 });
+
+        const toolPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "item:item-preview-snap",
+        });
+        expect(toolPart.sections?.find((s) => s.id === "output")?.text).not.toContain(
+          fakeBase64.slice(0, 64),
+        );
+      }),
+  );
 });
