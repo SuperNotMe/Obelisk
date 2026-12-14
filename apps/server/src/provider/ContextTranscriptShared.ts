@@ -68,6 +68,7 @@ export interface MeasuredTranscriptContext {
   readonly measuredTokens: number;
   readonly hasCompactionBoundary: boolean;
   readonly parts: ReadonlyArray<MeasuredTranscriptPart>;
+  readonly baselineSetupParts?: ReadonlyArray<MeasuredTranscriptPart>;
   readonly steps: ReadonlyArray<ContextInsightStep>;
   readonly inputTokens: number;
   readonly cacheRead: number;
@@ -597,6 +598,7 @@ export function buildMeasuredTranscriptContext(input: {
   readonly entries: ReadonlyArray<TranscriptEntryDescriptor>;
   readonly requests: ReadonlyArray<TranscriptRequestDescriptor>;
   readonly hiddenOutputRetention: MeasuredContextHiddenOutputRetention;
+  readonly baselineSetupParts?: ReadonlyArray<MeasuredTranscriptPart>;
 }): MeasuredTranscriptContext | undefined {
   if (input.requests.length === 0) return undefined;
 
@@ -886,6 +888,9 @@ export function buildMeasuredTranscriptContext(input: {
     measuredTokens: attribution.measuredTokens,
     hasCompactionBoundary: attribution.hasCompactionBoundary,
     parts,
+    ...(input.baselineSetupParts !== undefined && input.baselineSetupParts.length > 0
+      ? { baselineSetupParts: input.baselineSetupParts }
+      : {}),
     ...summary,
     codemodeInputTokens,
     codemodeTotalTokens,

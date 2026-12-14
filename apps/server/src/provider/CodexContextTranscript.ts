@@ -23,6 +23,7 @@ import {
   makeLruCache,
   type MeasuredTranscriptContext,
   type MeasuredTranscriptFingerprint,
+  type MeasuredTranscriptPart,
   numberOrZero,
   type ParsedTranscriptImage,
   pickStringArg,
@@ -85,6 +86,12 @@ interface ParsedCodexReplacementItem {
 }
 
 type ParsedCodexRecord =
+  | {
+      readonly kind: "session_meta";
+      readonly textPreview: string;
+      readonly chars: number;
+      readonly estTokens: number;
+    }
   | {
       readonly kind: "compacted";
       readonly timestamp?: string;
@@ -455,6 +462,24 @@ function parseCodexLine(lineText: string): ParsedCodexRecord | undefined {
   const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : undefined;
   const payload = asRecord(obj.payload);
 
+  if (type === "session_meta" && payload !== null) {
+    const rawBase = payload.base_instructions;
+    const rawBaseRecord = asRecord(rawBase);
+    const text =
+      typeof rawBase === "string"
+        ? rawBase
+        : rawBaseRecord !== null && typeof rawBaseRecord.text === "string"
+          ? rawBaseRecord.text
+          : "";
+    if (text.trim().length === 0) return undefined;
+    return {
+      kind: "session_meta",
+      textPreview: retainPreviewText(text),
+      chars: text.length,
+      estTokens: estimateContextTokens(text),
+    };
+  }
+
   if (type === "compacted") {
     const message = payload !== null && typeof payload.message === "string" ? payload.message : "";
     const parsed = parseCompactedReplacementHistory(payload?.replacement_history, message);
@@ -632,9 +657,23 @@ function buildMeasuredContextFromCodexRecords(
   let pendingVisibleOutputs: Array<TranscriptOutputDescriptor> = [];
   let pendingToolCallsCount = 0;
   let sawDeveloperMessage = false;
+  let latestBaseInstructions:
+    | {
+        readonly textPreview: string;
+        readonly chars: number;
+        readonly estTokens: number;
+      }
+    | undefined;
 
   for (let idx = 0; idx < records.length; idx += 1) {
     const rec = records[idx]!;
+
+    if (rec.kind === "session_meta") {
+      if (rec.chars > 0 && rec.estTokens > 0) {
+        latestBaseInstructions = rec;
+      }
+      continue;
+    }
 
     if (rec.kind === "turn_context") {
       if (rec.model !== undefined) currentModel = rec.model;
@@ -866,11 +905,30 @@ function buildMeasuredContextFromCodexRecords(
       ? "tool_loop"
       : "full";
 
+  const baselineSetupParts: ReadonlyArray<MeasuredTranscriptPart> =
+    latestBaseInstructions === undefined
+      ? []
+      : [
+          {
+            partId: "codex:base_instructions",
+            slot: "system",
+            wire: "system.base_instructions",
+            role: "system",
+            cat: "baseline",
+            title: "Codex base instructions",
+            text: latestBaseInstructions.textPreview,
+            chars: latestBaseInstructions.chars,
+            estTokens: latestBaseInstructions.estTokens,
+            meta: "session_meta",
+          },
+        ];
+
   return buildMeasuredTranscriptContext({
     fingerprint,
     entries,
     requests,
     hiddenOutputRetention: retention,
+    ...(baselineSetupParts.length > 0 ? { baselineSetupParts } : {}),
   });
 }
 

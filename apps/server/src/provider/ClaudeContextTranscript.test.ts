@@ -360,6 +360,228 @@ describe("ClaudeContextTranscript", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "parses prompt_snapshot systemPrompt into baselineSetupParts across compaction and distinguishes T3 vs CLI-only snapshots",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-snap-" });
+        const fakeCwd = "/Users/tester/snap-proj";
+        const projectDir = path.join(configDir, "projects", claudeProjectSlug(fakeCwd));
+        yield* fs.makeDirectory(projectDir, { recursive: true });
+
+        const reader = makeClaudeContextTranscriptReader();
+
+        // 1. Snapshot with built-in + T3 segments: takes latest on active branch, ignores abandoned branch and boundary marker.
+        const t3SessionId = "claude-snap-t3";
+        const t3Path = path.join(projectDir, `${t3SessionId}.jsonl`);
+        const t3Lines = [
+          {
+            uuid: "s-old",
+            parentUuid: null,
+            type: "attachment",
+            attachment: {
+              type: "prompt_snapshot",
+              systemPrompt: ["Stale system prompt before update"],
+            },
+          },
+          {
+            uuid: "u-1",
+            parentUuid: "s-old",
+            type: "user",
+            message: { role: "user", content: "Old question" },
+          },
+          {
+            uuid: "a-1",
+            parentUuid: "u-1",
+            type: "assistant",
+            message: {
+              id: "msg_old",
+              model: "claude-opus-5-5",
+              usage: { input_tokens: 20_000, output_tokens: 100 },
+              content: [{ type: "text", text: "Old answer" }],
+            },
+          },
+          {
+            uuid: "cb-1",
+            parentUuid: null,
+            logicalParentUuid: "a-1",
+            type: "system",
+            subtype: "compact_boundary",
+            compactMetadata: { trigger: "auto", preTokens: 20_100, postTokens: 8_000 },
+          },
+          // Abandoned branch with newer snapshot that must be dropped.
+          {
+            uuid: "s-abandoned",
+            parentUuid: "cb-1",
+            type: "attachment",
+            attachment: {
+              type: "prompt_snapshot",
+              systemPrompt: ["Abandoned branch system prompt"],
+            },
+          },
+          {
+            uuid: "a-abandoned",
+            parentUuid: "s-abandoned",
+            type: "assistant",
+            message: {
+              id: "msg_abandoned",
+              model: "claude-opus-5-5",
+              usage: { input_tokens: 9_000, output_tokens: 50 },
+              content: [{ type: "text", text: "Abandoned" }],
+            },
+          },
+          // Active branch snapshot with dynamic boundary, non-strings, empty strings, built-in + T3 segments.
+          {
+            uuid: "s-active",
+            parentUuid: "cb-1",
+            type: "attachment",
+            attachment: {
+              type: "prompt_snapshot",
+              systemPrompt: [
+                "You are Claude Code.",
+                "",
+                42,
+                "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+                "Follow repository conventions.",
+                "<runtime_info>Running in T3 Code</runtime_info>\n## T3 Code\nUse tools carefully.",
+              ],
+            },
+          },
+          {
+            uuid: "u-2",
+            parentUuid: "s-active",
+            type: "user",
+            message: { role: "user", content: "Inspect tests" },
+          },
+          {
+            uuid: "a-2",
+            parentUuid: "u-2",
+            type: "assistant",
+            message: {
+              id: "msg_active",
+              model: "claude-opus-5-5",
+              usage: { input_tokens: 10_000, output_tokens: 200 },
+              content: [{ type: "text", text: "Done." }],
+            },
+          },
+        ];
+        yield* fs.writeFileString(t3Path, `${t3Lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+
+        const t3Result = yield* reader.read({ configDir, sessionId: t3SessionId, cwd: fakeCwd });
+        expect(t3Result).toBeDefined();
+        expect(t3Result!.measuredTokens).toBe(10_200);
+        expect(t3Result!.parts.reduce((sum, part) => sum + part.estTokens, 0)).toBe(10_200);
+        expect(
+          t3Result!.parts.some(
+            (part) =>
+              part.partId === "claude:system_prompt" || part.partId === "claude:t3_instructions",
+          ),
+        ).toBe(false);
+        expect(t3Result!.baselineSetupParts).toEqual([
+          {
+            partId: "claude:system_prompt",
+            slot: "system",
+            wire: "system.base_instructions",
+            role: "system",
+            cat: "baseline",
+            title: "Claude system prompt",
+            text: "You are Claude Code.\n\nFollow repository conventions.",
+            chars: "You are Claude Code.\n\nFollow repository conventions.".length,
+            estTokens: expect.any(Number),
+            meta: "prompt_snapshot",
+          },
+          {
+            partId: "claude:t3_instructions",
+            slot: "system",
+            wire: "system.prompt",
+            role: "system",
+            cat: "baseline",
+            title: "T3 Code system instructions",
+            text: "<runtime_info>Running in T3 Code</runtime_info>\n## T3 Code\nUse tools carefully.",
+            chars:
+              "<runtime_info>Running in T3 Code</runtime_info>\n## T3 Code\nUse tools carefully."
+                .length,
+            estTokens: expect.any(Number),
+            meta: "prompt_snapshot",
+          },
+        ]);
+
+        // 2. CLI-only snapshot emitted before compaction (no T3 segment): retained after compaction with wire "system.prompt".
+        const cliSessionId = "claude-snap-cli";
+        const cliPath = path.join(projectDir, `${cliSessionId}.jsonl`);
+        const cliLines = [
+          {
+            uuid: "cli-s1",
+            parentUuid: null,
+            type: "attachment",
+            attachment: {
+              type: "prompt_snapshot",
+              systemPrompt: [
+                "You are Claude Code CLI.",
+                "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+                "Built-in tool guidance.",
+              ],
+            },
+          },
+          {
+            uuid: "cli-a1",
+            parentUuid: "cli-s1",
+            type: "assistant",
+            message: {
+              id: "cli_msg_1",
+              model: "claude-opus-5-5",
+              usage: { input_tokens: 15_000, output_tokens: 100 },
+              content: [{ type: "text", text: "Pre-compact reply" }],
+            },
+          },
+          {
+            uuid: "cli-cb",
+            parentUuid: null,
+            logicalParentUuid: "cli-a1",
+            type: "system",
+            subtype: "compact_boundary",
+            compactMetadata: { trigger: "auto", preTokens: 15_100, postTokens: 6_000 },
+          },
+          {
+            uuid: "cli-a2",
+            parentUuid: "cli-cb",
+            type: "assistant",
+            message: {
+              id: "cli_msg_2",
+              model: "claude-opus-5-5",
+              usage: { input_tokens: 6_000, output_tokens: 150 },
+              content: [{ type: "text", text: "Post-compact reply" }],
+            },
+          },
+        ];
+        yield* fs.writeFileString(
+          cliPath,
+          `${cliLines.map((l) => JSON.stringify(l)).join("\n")}\n`,
+        );
+
+        const cliResult = yield* reader.read({ configDir, sessionId: cliSessionId, cwd: fakeCwd });
+        expect(cliResult).toBeDefined();
+        expect(cliResult!.hasCompactionBoundary).toBe(true);
+        expect(cliResult!.measuredTokens).toBe(6_150);
+        expect(cliResult!.baselineSetupParts).toEqual([
+          {
+            partId: "claude:system_prompt",
+            slot: "system",
+            wire: "system.prompt",
+            role: "system",
+            cat: "baseline",
+            title: "Claude system prompt",
+            text: "You are Claude Code CLI.\n\nBuilt-in tool guidance.",
+            chars: "You are Claude Code CLI.\n\nBuilt-in tool guidance.".length,
+            estTokens: expect.any(Number),
+            meta: "prompt_snapshot",
+          },
+        ]);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("rejects symlinked transcripts and traversal session IDs", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

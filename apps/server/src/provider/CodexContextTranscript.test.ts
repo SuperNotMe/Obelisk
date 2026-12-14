@@ -36,6 +36,18 @@ describe("CodexContextTranscript", () => {
         const encryptedCompactionB64 = Buffer.alloc(3_800, 3).toString("base64");
         const initialLines = [
           {
+            type: "session_meta",
+            timestamp: "2026-12-14T07:59:59Z",
+            payload: { base_instructions: "Stale base instructions" },
+          },
+          {
+            type: "session_meta",
+            timestamp: "2026-12-14T08:00:00Z",
+            payload: {
+              base_instructions: { text: "You are Codex, an autonomous coding agent." },
+            },
+          },
+          {
             type: "turn_context",
             timestamp: "2026-12-14T08:00:00Z",
             payload: { model: "gpt-6.2-sol" },
@@ -215,6 +227,22 @@ describe("CodexContextTranscript", () => {
         expect(first!.mediaImageCount).toBe(1);
         expect(first!.mediaTotalBytes).toBe(7_500);
         expect(first!.parts.reduce((sum, part) => sum + part.estTokens, 0)).toBe(16_400);
+        expect(first!.parts.some((part) => part.partId === "codex:base_instructions")).toBe(false);
+        expect(first!.baselineSetupParts).toEqual([
+          {
+            partId: "codex:base_instructions",
+            slot: "system",
+            wire: "system.base_instructions",
+            role: "system",
+            cat: "baseline",
+            title: "Codex base instructions",
+            text: "You are Codex, an autonomous coding agent.",
+            chars: "You are Codex, an autonomous coding agent.".length,
+            estTokens: expect.any(Number),
+            meta: "session_meta",
+          },
+        ]);
+        expect(first!.baselineSetupParts?.[0]?.estTokens).toBeGreaterThan(0);
 
         const compactionPart = first!.parts.find((part) => part.cat === "compaction");
         expect(compactionPart?.estTokens).toBeGreaterThan(0);
@@ -280,6 +308,10 @@ describe("CodexContextTranscript", () => {
       const legacyId = "019d1f4e-f495-7f53-bbd0-3ef57195ce74";
       const legacyPath = path.join(dayDir, `rollout-2026-03-24T18-00-00-${legacyId}.jsonl`);
       const lines = [
+        {
+          type: "session_meta",
+          payload: { base_instructions: "Legacy string Codex base instructions." },
+        },
         { type: "turn_context", payload: { model: "gpt-5.4" } },
         {
           type: "response_item",
@@ -336,6 +368,13 @@ describe("CodexContextTranscript", () => {
       expect(result).toBeDefined();
       expect(result!.steps).toHaveLength(1);
       expect(result!.measuredTokens).toBe(10_120);
+      expect(result!.baselineSetupParts).toHaveLength(1);
+      expect(result!.baselineSetupParts?.[0]).toMatchObject({
+        partId: "codex:base_instructions",
+        wire: "system.base_instructions",
+        text: "Legacy string Codex base instructions.",
+        meta: "session_meta",
+      });
       expect(yield* reader.read({ codexHome, threadId: "linked-id" })).toBeUndefined();
       expect(yield* reader.read({ codexHome, threadId: "../outside" })).toBeUndefined();
     }).pipe(Effect.provide(NodeServices.layer)),

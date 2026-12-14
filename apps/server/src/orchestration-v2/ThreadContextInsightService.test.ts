@@ -1191,7 +1191,7 @@ describe("ThreadContextInsightService", () => {
   );
 
   it.effect(
-    "serves measured Antigravity insight from native transcript_full.jsonl and falls back to reconstructed when absent",
+    "serves measured Antigravity insight from native transcript_full.jsonl, carves setup and tool parts from baseline, and falls back to reconstructed when absent",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1220,6 +1220,11 @@ describe("ThreadContextInsightService", () => {
                 driver: ProviderDriverKind.make("antigravity"),
                 nativeId,
                 strength: "strong",
+              },
+              nativeMetadata: {
+                setupSummary: {
+                  mcpServers: [{ name: "linear", status: "connected" }],
+                },
               },
               contextUsage: {
                 usedTokens: 25_000,
@@ -1289,7 +1294,11 @@ describe("ThreadContextInsightService", () => {
           Effect.provide(
             makeServiceLayer({
               records,
-              providers: [makeServerProvider("antigravity", "antigravity")],
+              providers: [
+                makeServerProvider("antigravity", "antigravity", [
+                  { name: "ste", description: "Simplified technical Chinese", enabled: true },
+                ]),
+              ],
               stateDir,
             }),
           ),
@@ -1299,12 +1308,34 @@ describe("ThreadContextInsightService", () => {
         const fallback = yield* service.getThreadContextInsight({ threadId: THREAD_ID });
         expect(fallback.fidelity).toBe("reconstructed");
         expect(fallback.window.measuredTokens).toBe(25_000);
+        const reconstructedBaseline = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "sys:baseline:0",
+        });
+        expect(reconstructedBaseline.text).toContain("<t3_code_instructions>");
+        expect(reconstructedBaseline.text).toContain("<runtime_info>");
 
-        // Seed transcript_full.jsonl at the resolved provider profile path.
+        // Seed transcript_full.jsonl and profile-managed GEMINI.md symlink + mcp_config.json.
         const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, instanceId).pipe(
           Effect.provideService(Digest.Digest, digest),
           Effect.provideService(Path.Path, path),
         );
+        const geminiHomeDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ctx-agy-gemini-" });
+        const realGeminiMd = path.join(geminiHomeDir, "GEMINI.md");
+        yield* fs.writeFileString(realGeminiMd, "Global Antigravity GEMINI rules. ".repeat(20));
+        yield* fs.makeDirectory(path.join(dirs.profile, "config"), { recursive: true });
+        yield* fs.symlink(realGeminiMd, path.join(dirs.profile, "GEMINI.md"));
+        yield* fs.writeFileString(
+          path.join(dirs.profile, "config", "mcp_config.json"),
+          JSON.stringify({
+            mcpServers: {
+              "claude-mem": {},
+              "disabled-mcp": { disabled: true },
+              "t3-code": {},
+            },
+          }),
+        );
+        const canonicalGeminiMd = yield* fs.realPath(realGeminiMd);
         const logFile = path.join(
           dirs.profile,
           "antigravity-acp",
@@ -1364,9 +1395,116 @@ describe("ThreadContextInsightService", () => {
         expect(measured.window.measuredTokens).toBe(19_400);
         expect(measured.window.maxTokens).toBe(1_048_576);
         expect(measured.reconcile.unattributedTokens).toBe(0);
+        expect(measured.reconcile.scale).toBe(1);
+        expect(measured.rawIndex.reduce((sum, item) => sum + item.estTokens, 0)).toBe(19_400);
         expect(measured.steps).toHaveLength(1);
         expect(measured.buckets.some((bucket) => bucket.id === "files")).toBe(true);
         expect(measured.buckets.some((bucket) => bucket.id === "reasoning")).toBe(true);
+        expect(measured.buckets.some((bucket) => bucket.id === "skills")).toBe(true);
+        expect(measured.buckets.some((bucket) => bucket.id === "agents_global")).toBe(true);
+        expect(measured.buckets.some((bucket) => bucket.id === "mcp")).toBe(true);
+        expect(measured.buckets.some((bucket) => bucket.id === "cm_catalog")).toBe(true);
+
+        const geminiGlobalItem = measured.rawIndex.find(
+          (item) => item.wire === "system.instruction_source" && item.cat === "agents_global",
+        );
+        expect(geminiGlobalItem).toBeDefined();
+        expect(geminiGlobalItem?.meta).toBe(`${canonicalGeminiMd} · estimated`);
+        expect(geminiGlobalItem?.title).not.toContain(dirs.profile);
+
+        const mcpTitles = measured.rawIndex
+          .filter((item) => item.wire === "system.mcp_server")
+          .map((item) => item.title);
+        expect(mcpTitles).toEqual(["linear", "claude-mem"]);
+        expect(mcpTitles).not.toContain("disabled-mcp");
+        expect(mcpTitles).not.toContain("t3-code");
+
+        const residualBaseline = measured.rawIndex.find(
+          (item) => item.partId === "measured:baseline",
+        );
+        expect(residualBaseline?.title).toBe("Provider baseline");
+        expect(residualBaseline?.meta).toBe("measured");
+        expect(residualBaseline?.estTokens).toBeGreaterThan(0);
+
+        const carvedTools = measured.rawIndex.filter((item) => item.slot === "tools");
+        expect(carvedTools.length).toBeGreaterThan(0);
+        for (const tool of carvedTools) {
+          expect(tool.wire).toBe("tool.schema");
+          expect(tool.cat).toBe("cm_catalog");
+          expect(tool.meta).toMatch(/estimated$/u);
+        }
+
+        // Leading slots strictly follow system -> tools -> messages.
+        const firstToolIdx = measured.rawIndex.findIndex((item) => item.slot === "tools");
+        const firstMessageIdx = measured.rawIndex.findIndex((item) => item.slot === "messages");
+        expect(firstToolIdx).toBeGreaterThan(0);
+        expect(firstMessageIdx).toBeGreaterThan(firstToolIdx);
+        expect(
+          measured.rawIndex.slice(0, firstToolIdx).every((item) => item.slot === "system"),
+        ).toBe(true);
+        expect(
+          measured.rawIndex
+            .slice(firstToolIdx, firstMessageIdx)
+            .every((item) => item.slot === "tools"),
+        ).toBe(true);
+
+        // Antigravity measured mode carves only PULL_REQUEST_LINKING_INSTRUCTIONS (not USER_INPUT wrappers).
+        const carvedBaselinePart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "sys:baseline:0",
+        });
+        expect(carvedBaselinePart.meta).toBe("estimated");
+        expect(carvedBaselinePart.text).toContain("<pull_request_linking>");
+        expect(carvedBaselinePart.text).not.toContain("<t3_code_instructions>");
+        expect(carvedBaselinePart.text).not.toContain("<runtime_info>");
+
+        const carvedSkillPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "sys:skill:0",
+        });
+        expect(carvedSkillPart.title).toBe("ste");
+        expect(carvedSkillPart.meta).toBe("estimated");
+        expect(carvedSkillPart.text).toContain("Simplified technical Chinese");
+
+        const carvedMcpPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "sys:mcp:0",
+        });
+        expect(carvedMcpPart.title).toBe("linear");
+        expect(carvedMcpPart.meta).toBe("connected · estimated");
+
+        const profileMcpPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "sys:mcp:1",
+        });
+        expect(profileMcpPart.title).toBe("claude-mem");
+        expect(profileMcpPart.text).toBe("claude-mem (profile)");
+        expect(profileMcpPart.meta).toBe("profile · estimated");
+
+        // Updating the symlinked GEMINI.md invalidates the cache and refreshes tokens while preserving conservation.
+        const updatedGeminiText = "Updated Antigravity GEMINI rules with extra guidance. ".repeat(
+          60,
+        );
+        yield* fs.writeFileString(realGeminiMd, updatedGeminiText);
+        const refreshed = yield* service.getThreadContextInsight({ threadId: THREAD_ID });
+        expect(refreshed.rawIndex.reduce((sum, item) => sum + item.estTokens, 0)).toBe(19_400);
+        const refreshedGeminiItem = refreshed.rawIndex.find(
+          (item) => item.partId === geminiGlobalItem!.partId,
+        );
+        expect(refreshedGeminiItem?.estTokens).toBeGreaterThan(geminiGlobalItem!.estTokens);
+        const refreshedGeminiPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: geminiGlobalItem!.partId,
+        });
+        expect(refreshedGeminiPart.text).toBe(updatedGeminiText);
+
+        const carvedToolPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: carvedTools[0]!.partId,
+        });
+        expect(carvedToolPart.slot).toBe("tools");
+        expect(carvedToolPart.meta).toMatch(/estimated$/u);
+        expect(carvedToolPart.text).toContain("inputSchema");
 
         const readPart = yield* service.getThreadContextPart({
           threadId: THREAD_ID,
@@ -1378,7 +1516,7 @@ describe("ThreadContextInsightService", () => {
   );
 
   it.effect(
-    "dispatches Claude and Codex measured transcripts by driver and falls back to reconstructed when missing",
+    "dispatches Claude and Codex measured transcripts, deduplicates transcript setup items, and preserves token conservation",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1387,9 +1525,18 @@ describe("ThreadContextInsightService", () => {
         const claudeHome = path.join(root, "claude-home");
         const codexHome = path.join(root, "codex-home");
         const workspaceRoot = path.join(root, "workspace");
+        const globalRulesDir = path.join(root, "global-rules");
         yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(globalRulesDir, { recursive: true });
 
-        const checkDriver = (input: {
+        const localClaudeMd = path.join(workspaceRoot, "CLAUDE.md");
+        const globalClaudeMd = path.join(globalRulesDir, "CLAUDE.md");
+        const localAgentsMd = path.join(workspaceRoot, "AGENTS.md");
+        yield* fs.writeFileString(localClaudeMd, "Local Claude workspace rules ".repeat(15));
+        yield* fs.writeFileString(globalClaudeMd, "Global Claude user rules ".repeat(15));
+        yield* fs.writeFileString(localAgentsMd, "Local Codex repo rules ".repeat(15));
+
+        const runDriver = (input: {
           readonly driver: "claudeAgent" | "codex";
           readonly nativeId: string;
           readonly model: string;
@@ -1397,6 +1544,12 @@ describe("ThreadContextInsightService", () => {
           readonly logPath: string;
           readonly logContent: string;
           readonly expectedTokens: number;
+          readonly nativeMetadata: NonNullable<OrchestrationV2ProviderThread["nativeMetadata"]>;
+          readonly skills: ReadonlyArray<{
+            readonly name: string;
+            readonly description?: string;
+            readonly enabled: boolean;
+          }>;
         }) =>
           Effect.gen(function* () {
             const instanceId = ProviderInstanceId.make(input.driver);
@@ -1417,6 +1570,7 @@ describe("ThreadContextInsightService", () => {
                     nativeId: input.nativeId,
                     strength: "strong",
                   },
+                  nativeMetadata: input.nativeMetadata,
                   contextUsage: { usedTokens: input.expectedTokens, maxTokens: 200_000 },
                 }),
               ],
@@ -1440,7 +1594,7 @@ describe("ThreadContextInsightService", () => {
               Effect.provide(
                 makeServiceLayer({
                   records,
-                  providers: [makeServerProvider(input.driver, input.driver)],
+                  providers: [makeServerProvider(input.driver, input.driver, input.skills)],
                   settings,
                   workspaceRoot,
                 }),
@@ -1455,37 +1609,266 @@ describe("ThreadContextInsightService", () => {
             expect(measured.fidelity).toBe("measured");
             expect(measured.window.measuredTokens).toBe(input.expectedTokens);
             expect(measured.reconcile.unattributedTokens).toBe(0);
+            expect(measured.reconcile.scale).toBe(1);
+            expect(measured.rawIndex.reduce((sum, item) => sum + item.estTokens, 0)).toBe(
+              input.expectedTokens,
+            );
+            return { measured, service };
           });
 
-        yield* checkDriver({
+        // Claude: carves systemPrompt.append, non-duplicate instruction source/MCP, and T3 tools;
+        // deduplicates path-matched instructions, skill_listing, and mcp_instructions_delta mentions,
+        // while keeping late mid-session attachments in their original position after messages.
+        const claudeResult = yield* runDriver({
           driver: "claudeAgent",
           nativeId: "claude-dispatch-1",
           model: "claude-opus-5-5",
           homePath: claudeHome,
-          expectedTokens: 10_300,
+          expectedTokens: 16_200,
+          nativeMetadata: {
+            instructionSources: [localClaudeMd, globalClaudeMd],
+            setupSummary: {
+              skills: ["extra-skill"],
+              mcpServers: [
+                { name: "claude-mem", status: "connected" },
+                { name: "linear", status: "connected" },
+              ],
+            },
+          },
+          skills: [{ name: "ste", description: "Simplified Chinese", enabled: true }],
           logPath: path.join(
             claudeHome,
             "projects",
             claudeProjectSlug(workspaceRoot),
             "claude-dispatch-1.jsonl",
           ),
-          logContent: `${JSON.stringify({
-            type: "assistant",
-            message: {
-              id: "msg_d1",
-              model: "claude-opus-5-5",
-              usage: { input_tokens: 10_000, output_tokens: 300 },
-              content: [{ type: "text", text: "OK" }],
+          logContent: `${[
+            {
+              type: "user",
+              message: { role: "user", content: "Inspect workspace" },
             },
-          })}\n`,
+            {
+              type: "assistant",
+              message: {
+                id: "msg_d1",
+                model: "claude-opus-5-5",
+                usage: { input_tokens: 15_000, output_tokens: 300 },
+                content: [{ type: "text", text: "Working on it." }],
+              },
+            },
+            {
+              type: "attachment",
+              attachment: {
+                type: "instructions",
+                files: [
+                  {
+                    path: `${globalRulesDir}/./CLAUDE.md`,
+                    content: "Global Claude rules",
+                  },
+                ],
+              },
+            },
+            {
+              type: "attachment",
+              attachment: {
+                type: "skill_listing",
+                content: "- ste: simplified chinese",
+              },
+            },
+            {
+              type: "attachment",
+              attachment: {
+                type: "mcp_instructions_delta",
+                addedBlocks: ["## claude-mem\nUse memory tools."],
+              },
+            },
+            {
+              type: "assistant",
+              message: {
+                id: "msg_d2",
+                model: "claude-opus-5-5",
+                usage: { input_tokens: 16_000, output_tokens: 200 },
+                content: [{ type: "text", text: "Done." }],
+              },
+            },
+          ]
+            .map((line) => JSON.stringify(line))
+            .join("\n")}\n`,
         });
 
-        yield* checkDriver({
+        const claudePartIds = claudeResult.measured.rawIndex.map((item) => item.partId);
+        expect(claudePartIds).toContain("sys:baseline:0");
+        // Global CLAUDE.md shares basename "CLAUDE.md" with local CLAUDE.md, so dedup must match by normalized path.
+        expect(claudePartIds).toContain("sys:instr:0");
+        expect(claudePartIds).not.toContain("sys:instr:1");
+        expect(claudePartIds.some((id) => id.startsWith("sys:skill:"))).toBe(false);
+        expect(
+          claudeResult.measured.rawIndex
+            .filter((item) => item.partId.startsWith("sys:mcp:"))
+            .map((item) => item.title),
+        ).toEqual(["linear"]);
+        expect(claudeResult.measured.rawIndex.some((item) => item.slot === "tools")).toBe(true);
+        expect(
+          claudeResult.measured.rawIndex.find((item) => item.partId === "measured:baseline")?.title,
+        ).toBe("Provider baseline");
+
+        // Leading carved system -> carved tools -> messages, with late attachments kept after msg_d1.
+        const claudeFirstToolIdx = claudeResult.measured.rawIndex.findIndex(
+          (item) => item.slot === "tools",
+        );
+        const claudeFirstMsgIdx = claudeResult.measured.rawIndex.findIndex(
+          (item) => item.slot === "messages",
+        );
+        const claudeLateSkillIdx = claudeResult.measured.rawIndex.findIndex(
+          (item) => item.wire === "system.skill",
+        );
+        expect(claudeFirstToolIdx).toBeGreaterThan(0);
+        expect(claudeFirstMsgIdx).toBeGreaterThan(claudeFirstToolIdx);
+        expect(claudeLateSkillIdx).toBeGreaterThan(claudeFirstMsgIdx);
+
+        // Claude with T3 prompt_snapshot: carves claude:system_prompt + claude:t3_instructions and suppresses sys:baseline:0.
+        const claudeWithT3Snap = yield* runDriver({
+          driver: "claudeAgent",
+          nativeId: "claude-dispatch-snap-t3",
+          model: "claude-opus-5-5",
+          homePath: claudeHome,
+          expectedTokens: 16_200,
+          nativeMetadata: {},
+          skills: [],
+          logPath: path.join(
+            claudeHome,
+            "projects",
+            claudeProjectSlug(workspaceRoot),
+            "claude-dispatch-snap-t3.jsonl",
+          ),
+          logContent: `${[
+            {
+              uuid: "snap-t3-1",
+              parentUuid: null,
+              type: "attachment",
+              attachment: {
+                type: "prompt_snapshot",
+                systemPrompt: [
+                  "You are Claude Code. ".repeat(30),
+                  "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+                  "<runtime_info>T3 Code runtime</runtime_info>\n## T3 Code\nOrchestration guidance. ".repeat(
+                    20,
+                  ),
+                ],
+              },
+            },
+            {
+              uuid: "snap-t3-u1",
+              parentUuid: "snap-t3-1",
+              type: "user",
+              message: { role: "user", content: "Inspect workspace" },
+            },
+            {
+              uuid: "snap-t3-a1",
+              parentUuid: "snap-t3-u1",
+              type: "assistant",
+              message: {
+                id: "msg_snap_t3",
+                model: "claude-opus-5-5",
+                usage: { input_tokens: 16_000, output_tokens: 200 },
+                content: [{ type: "text", text: "Done." }],
+              },
+            },
+          ]
+            .map((line) => JSON.stringify(line))
+            .join("\n")}\n`,
+        });
+        const claudeT3SnapIds = claudeWithT3Snap.measured.rawIndex.map((item) => item.partId);
+        expect(claudeT3SnapIds).toContain("claude:system_prompt");
+        expect(claudeT3SnapIds).toContain("claude:t3_instructions");
+        expect(claudeT3SnapIds).not.toContain("sys:baseline:0");
+        expect(
+          claudeWithT3Snap.measured.rawIndex.find((item) => item.partId === "claude:system_prompt"),
+        ).toMatchObject({
+          wire: "system.base_instructions",
+          meta: "prompt_snapshot · estimated",
+        });
+        expect(
+          claudeWithT3Snap.measured.rawIndex.find(
+            (item) => item.partId === "claude:t3_instructions",
+          ),
+        ).toMatchObject({
+          wire: "system.prompt",
+          meta: "prompt_snapshot · estimated",
+        });
+
+        // Claude CLI without T3 segment: carves only claude:system_prompt, suppresses sys:baseline:0 without fabricating T3 instructions.
+        const claudeCliSnap = yield* runDriver({
+          driver: "claudeAgent",
+          nativeId: "claude-dispatch-snap-cli",
+          model: "claude-opus-5-5",
+          homePath: claudeHome,
+          expectedTokens: 16_200,
+          nativeMetadata: {},
+          skills: [],
+          logPath: path.join(
+            claudeHome,
+            "projects",
+            claudeProjectSlug(workspaceRoot),
+            "claude-dispatch-snap-cli.jsonl",
+          ),
+          logContent: `${[
+            {
+              uuid: "snap-cli-1",
+              parentUuid: null,
+              type: "attachment",
+              attachment: {
+                type: "prompt_snapshot",
+                systemPrompt: ["You are standalone Claude Code CLI. ".repeat(30)],
+              },
+            },
+            {
+              uuid: "snap-cli-u1",
+              parentUuid: "snap-cli-1",
+              type: "user",
+              message: { role: "user", content: "Inspect workspace" },
+            },
+            {
+              uuid: "snap-cli-a1",
+              parentUuid: "snap-cli-u1",
+              type: "assistant",
+              message: {
+                id: "msg_snap_cli",
+                model: "claude-opus-5-5",
+                usage: { input_tokens: 16_000, output_tokens: 200 },
+                content: [{ type: "text", text: "Done." }],
+              },
+            },
+          ]
+            .map((line) => JSON.stringify(line))
+            .join("\n")}\n`,
+        });
+        const claudeCliSnapIds = claudeCliSnap.measured.rawIndex.map((item) => item.partId);
+        expect(claudeCliSnapIds).toContain("claude:system_prompt");
+        expect(claudeCliSnapIds).not.toContain("claude:t3_instructions");
+        expect(claudeCliSnapIds).not.toContain("sys:baseline:0");
+        expect(
+          claudeCliSnap.measured.rawIndex.find((item) => item.partId === "claude:system_prompt"),
+        ).toMatchObject({
+          wire: "system.prompt",
+          meta: "prompt_snapshot · estimated",
+        });
+
+        // Codex: native developer/AGENTS.md/skills_instructions suppress duplicate carving,
+        // while T3 tools and non-duplicate MCP servers are carved from measured:baseline.
+        const codexResult = yield* runDriver({
           driver: "codex",
           nativeId: "01a21158-c9a8-7df2-9151-750a822e8999",
           model: "gpt-6.2-sol",
           homePath: codexHome,
           expectedTokens: 12_250,
+          nativeMetadata: {
+            instructionSources: [localAgentsMd],
+            setupSummary: {
+              mcpServers: [{ name: "linear", status: "connected" }],
+            },
+          },
+          skills: [{ name: "codex-skill", description: "Repo workflow", enabled: true }],
           logPath: path.join(
             codexHome,
             "sessions",
@@ -1494,14 +1877,274 @@ describe("ThreadContextInsightService", () => {
             "13",
             "rollout-2026-12-13T10-00-00-01a21158-c9a8-7df2-9151-750a822e8999.jsonl",
           ),
-          logContent: `${JSON.stringify({
-            type: "token_usage_record",
-            payload: {
-              response_id: "resp_d1",
-              usage: { input_tokens: 12_000, output_tokens: 250 },
+          logContent: `${[
+            {
+              type: "session_meta",
+              payload: {
+                base_instructions: {
+                  text: "You are Codex, an autonomous software engineering agent. ".repeat(25),
+                },
+              },
             },
-          })}\n`,
+            {
+              type: "response_item",
+              payload: {
+                type: "message",
+                role: "developer",
+                content: [
+                  {
+                    type: "input_text",
+                    text: "<t3_code_instructions>Rules</t3_code_instructions>",
+                  },
+                ],
+              },
+            },
+            {
+              type: "response_item",
+              payload: {
+                type: "message",
+                role: "user",
+                content: [
+                  { type: "input_text", text: "# AGENTS.md instructions for /workspace\nRules" },
+                ],
+              },
+            },
+            {
+              type: "response_item",
+              payload: {
+                type: "message",
+                role: "user",
+                content: [
+                  {
+                    type: "input_text",
+                    text: "<skills_instructions>\n- codex-skill\n</skills_instructions>",
+                  },
+                ],
+              },
+            },
+            {
+              type: "response_item",
+              payload: {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: "Fix the bug" }],
+              },
+            },
+            {
+              type: "token_usage_record",
+              payload: {
+                response_id: "resp_d1",
+                usage: { input_tokens: 12_000, output_tokens: 250 },
+              },
+            },
+          ]
+            .map((line) => JSON.stringify(line))
+            .join("\n")}\n`,
         });
+
+        const codexPartIds = codexResult.measured.rawIndex.map((item) => item.partId);
+        expect(codexPartIds).toContain("codex:base_instructions");
+        expect(
+          codexResult.measured.rawIndex.find((item) => item.partId === "codex:base_instructions"),
+        ).toMatchObject({
+          wire: "system.base_instructions",
+          cat: "baseline",
+          title: "Codex base instructions",
+          meta: "session_meta · estimated",
+        });
+        expect(codexResult.measured.rawIndex.some((item) => item.wire === "system.prompt")).toBe(
+          true,
+        );
+        expect(
+          codexResult.measured.rawIndex.some((item) => item.wire === "system.instruction_source"),
+        ).toBe(true);
+        expect(codexResult.measured.rawIndex.some((item) => item.wire === "system.skill")).toBe(
+          true,
+        );
+        expect(codexPartIds).not.toContain("sys:baseline:0");
+        expect(codexPartIds.some((id) => id.startsWith("sys:instr:"))).toBe(false);
+        expect(codexPartIds.some((id) => id.startsWith("sys:skill:"))).toBe(false);
+        expect(
+          codexResult.measured.rawIndex
+            .filter((item) => item.partId.startsWith("sys:mcp:"))
+            .map((item) => item.title),
+        ).toEqual(["linear"]);
+        expect(codexResult.measured.rawIndex.some((item) => item.slot === "tools")).toBe(true);
+        expect(
+          codexResult.measured.rawIndex.find((item) => item.partId === "measured:baseline")?.title,
+        ).toBe("Provider baseline");
+
+        // Leading native system items stay before carved tools, which precede messages.
+        const codexFirstToolIdx = codexResult.measured.rawIndex.findIndex(
+          (item) => item.slot === "tools",
+        );
+        const codexFirstMsgIdx = codexResult.measured.rawIndex.findIndex(
+          (item) => item.slot === "messages",
+        );
+        expect(codexFirstToolIdx).toBeGreaterThan(0);
+        expect(codexFirstMsgIdx).toBeGreaterThan(codexFirstToolIdx);
+        expect(
+          codexResult.measured.rawIndex
+            .slice(0, codexFirstToolIdx)
+            .every((item) => item.slot === "system"),
+        ).toBe(true);
+        expect(
+          codexResult.measured.rawIndex
+            .slice(codexFirstToolIdx, codexFirstMsgIdx)
+            .every((item) => item.slot === "tools"),
+        ).toBe(true);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest))),
+  );
+
+  it.effect(
+    "scales carved baseline candidates on budget overflow and skips carving when measured baseline is zero",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const digest = yield* Digest.Digest;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ctx-carve-edge-" });
+        const rulesDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ctx-carve-rules-" });
+        const bigRulesFile = path.join(rulesDir, "AGENTS.md");
+        yield* fs.writeFileString(bigRulesFile, "Detailed repository rules.\n".repeat(120));
+
+        const instanceId = ProviderInstanceId.make("antigravity");
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, instanceId).pipe(
+          Effect.provideService(Digest.Digest, digest),
+          Effect.provideService(Path.Path, path),
+        );
+
+        const runEdge = (input: {
+          readonly nativeId: string;
+          readonly userContent: string;
+          readonly inputTokens: number;
+          readonly outputTokens: number;
+        }) =>
+          Effect.gen(function* () {
+            const ptId = ProviderThreadId.make(`pt-${input.nativeId}`);
+            const logFile = path.join(
+              dirs.profile,
+              "antigravity-acp",
+              "brain",
+              input.nativeId,
+              ".system_generated",
+              "logs",
+              "transcript_full.jsonl",
+            );
+            yield* fs.makeDirectory(path.dirname(logFile), { recursive: true });
+            yield* fs.writeFileString(
+              logFile,
+              `${[
+                {
+                  step_index: 0,
+                  type: "USER_INPUT",
+                  status: "DONE",
+                  created_at: "2026-12-14T08:00:00Z",
+                  content: input.userContent,
+                },
+                {
+                  step_index: 1,
+                  type: "PLANNER_RESPONSE",
+                  status: "DONE",
+                  created_at: "2026-12-14T08:00:05Z",
+                  model: "gemini-4-neon",
+                  input_tokens: input.inputTokens,
+                  cache_read_tokens: 0,
+                  output_tokens: input.outputTokens,
+                  content: "OK",
+                },
+              ]
+                .map((line) => JSON.stringify(line))
+                .join("\n")}\n`,
+            );
+
+            const records: FixtureRecords = {
+              thread: makeThread({
+                providerInstanceId: instanceId,
+                activeProviderThreadId: ptId,
+                modelSelection: { instanceId, model: "gemini-4-neon" },
+              }),
+              providerThreads: [
+                makeProviderThread({
+                  id: ptId,
+                  driver: ProviderDriverKind.make("antigravity"),
+                  providerInstanceId: instanceId,
+                  nativeThreadRef: {
+                    driver: ProviderDriverKind.make("antigravity"),
+                    nativeId: input.nativeId,
+                    strength: "strong",
+                  },
+                  nativeMetadata: {
+                    instructionSources: [bigRulesFile],
+                    setupSummary: { mcpServers: [{ name: "linear", status: "connected" }] },
+                  },
+                }),
+              ],
+              providerTurns: [],
+              turnItems: [],
+              messages: [],
+              runs: [],
+              attempts: [],
+            };
+
+            const service = yield* ThreadContextInsightService.ThreadContextInsightService.pipe(
+              Effect.provide(
+                makeServiceLayer({
+                  records,
+                  providers: [
+                    makeServerProvider("antigravity", "antigravity", [
+                      { name: "ste", description: "Chinese style", enabled: true },
+                    ]),
+                  ],
+                  stateDir,
+                }),
+              ),
+            );
+            return yield* service.getThreadContextInsight({ threadId: THREAD_ID });
+          });
+
+        // 1. Overflow: candidateSum >> baselineBudget (199) -> proportional Hamilton split, drop measured:baseline.
+        const overflow = yield* runEdge({
+          nativeId: "agy-carve-overflow-1",
+          userContent: "Hi",
+          inputTokens: 200,
+          outputTokens: 50,
+        });
+        expect(overflow.fidelity).toBe("measured");
+        expect(overflow.window.measuredTokens).toBe(250);
+        expect(overflow.reconcile.unattributedTokens).toBe(0);
+        expect(overflow.reconcile.scale).toBe(1);
+        expect(overflow.rawIndex.reduce((sum, item) => sum + item.estTokens, 0)).toBe(250);
+        expect(overflow.rawIndex.some((item) => item.partId === "measured:baseline")).toBe(false);
+        const carvedOverflowParts = overflow.rawIndex.filter(
+          (item) => item.partId.startsWith("sys:") || item.partId.startsWith("tool:t3:"),
+        );
+        expect(carvedOverflowParts.length).toBeGreaterThan(0);
+        for (const part of carvedOverflowParts) {
+          expect(part.estTokens).toBeGreaterThan(0);
+          expect(part.meta).toMatch(/estimated$/u);
+        }
+
+        // 2. Zero baseline: huge initial USER_INPUT exceeds promptTokens -> no measured:baseline, no fabricated parts.
+        const zeroBaseline = yield* runEdge({
+          nativeId: "agy-carve-zero-1",
+          userContent: "word ".repeat(500),
+          inputTokens: 100,
+          outputTokens: 50,
+        });
+        expect(zeroBaseline.fidelity).toBe("measured");
+        expect(zeroBaseline.window.measuredTokens).toBe(150);
+        expect(zeroBaseline.reconcile.unattributedTokens).toBe(0);
+        expect(zeroBaseline.reconcile.scale).toBe(1);
+        expect(zeroBaseline.rawIndex.reduce((sum, item) => sum + item.estTokens, 0)).toBe(150);
+        expect(zeroBaseline.rawIndex.some((item) => item.partId === "measured:baseline")).toBe(
+          false,
+        );
+        expect(
+          zeroBaseline.rawIndex.some(
+            (item) => item.partId.startsWith("sys:") || item.partId.startsWith("tool:t3:"),
+          ),
+        ).toBe(false);
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest))),
   );
 });

@@ -40,6 +40,7 @@ import { isSkillDisabled } from "@t3tools/shared/agentTools";
 import {
   computeReconcile,
   CONTEXT_CATEGORY_GROUP,
+  distributeIntegerTokens,
   estimateContextTokens,
 } from "@t3tools/shared/contextInsight";
 import { formatBytes } from "@t3tools/shared/formatBytes";
@@ -58,6 +59,8 @@ import * as ServerConfig from "../config.ts";
 import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import { listExposedT3McpToolsForThread } from "../mcp/t3McpToolCatalog.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { readAntigravityProfileMcpNames } from "../provider/acp/AntigravityAcpSupport.ts";
+import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import { buildCodexAdditionalContext } from "../provider/CodexDeveloperInstructions.ts";
 import { makeNativeContextTranscriptReader } from "../provider/NativeContextTranscript.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -74,6 +77,10 @@ const MAX_INSTRUCTION_SOURCE_BYTES = 512 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 32;
 const TRUNCATION_SUFFIX = "\n… (truncated)";
+const MEASURED_BASELINE_PART_ID = "measured:baseline";
+const RESIDUAL_BASELINE_TITLE = "Provider baseline";
+const RESIDUAL_BASELINE_TEXT =
+  "Remaining measured provider baseline (built-in system prompt, undeclared rules, and built-in/MCP tool schemas).";
 
 interface InternalPartSection {
   readonly id: "input" | "output" | "error";
@@ -501,6 +508,7 @@ function buildBaselineInstructionText(input: {
   readonly activeProviderThread: OrchestrationV2ProviderThread | null;
   readonly settings: ServerSettings;
   readonly cwd: string | null;
+  readonly mode: "measured" | "reconstructed";
 }): string {
   const agentFeedback = input.settings.agentFeedback.mode;
   const hasBrowserTools = input.settings.enableAgentBrowserAccess;
@@ -549,6 +557,11 @@ function buildBaselineInstructionText(input: {
   }
 
   if (input.driver === "antigravity") {
+    // Antigravity's transcript USER_INPUT already includes <t3_code_instructions> and <runtime_info>;
+    // only sessionSystemPromptAppend injects PULL_REQUEST_LINKING_INSTRUCTIONS outside the transcript.
+    if (input.mode === "measured") {
+      return PULL_REQUEST_LINKING_INSTRUCTIONS;
+    }
     const wrapped = t3AcpPromptWithInstructions({
       prompt: "",
       state: {
@@ -571,6 +584,198 @@ function buildBaselineInstructionText(input: {
   }
 
   return "";
+}
+
+function withEstimatedMeta(meta: string | undefined): string {
+  return meta !== undefined && meta.length > 0 ? `${meta} · estimated` : "estimated";
+}
+
+function extractInstructionSourceMetaPath(meta: string | undefined): string | null {
+  if (meta === undefined) return null;
+  const stripped = meta.replace(/(?:^|\s*·\s*)estimated$/u, "").trim();
+  return stripped.length > 0 ? stripped : null;
+}
+
+function normalizeComparisonPath(rawPath: string): string {
+  const unified = rawPath.trim().replaceAll("\\", "/");
+  if (unified.length === 0) return "";
+  const driveMatch = /^([a-zA-Z]):(\/.*)?$/u.exec(unified);
+  const drivePrefix = driveMatch !== null ? `${driveMatch[1]!.toLowerCase()}:` : "";
+  const body = driveMatch !== null ? (driveMatch[2] ?? "") : unified;
+  const isAbsolute = body.startsWith("/");
+  const segments = body.split("/");
+  const resolved: Array<string> = [];
+  for (const segment of segments) {
+    if (segment.length === 0 || segment === ".") continue;
+    if (segment === "..") {
+      if (resolved.length > 0 && resolved[resolved.length - 1] !== "..") {
+        resolved.pop();
+      } else if (!isAbsolute) {
+        resolved.push("..");
+      }
+    } else {
+      resolved.push(segment);
+    }
+  }
+  return `${drivePrefix}${isAbsolute ? "/" : ""}${resolved.join("/")}`;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function textMentionsIdentifier(text: string, identifier: string): boolean {
+  if (identifier.length === 0 || text.length === 0) return false;
+  const pattern = new RegExp(
+    `(?:^|[^a-zA-Z0-9_-])${escapeRegExp(identifier)}(?:$|[^a-zA-Z0-9_-])`,
+    "iu",
+  );
+  return pattern.test(text);
+}
+
+function carveMeasuredBaselineParts(input: {
+  readonly measuredParts: ReadonlyArray<InternalPart>;
+  readonly nativeBaselineParts?: ReadonlyArray<InternalPart>;
+  readonly systemParts: ReadonlyArray<InternalPart>;
+  readonly toolParts: ReadonlyArray<InternalPart>;
+}): ReadonlyArray<InternalPart> {
+  const { measuredParts } = input;
+  const baselineIdx = measuredParts.findIndex((part) => part.partId === MEASURED_BASELINE_PART_ID);
+  if (baselineIdx === -1) return measuredParts;
+  const baselinePart = measuredParts[baselineIdx]!;
+  if (baselinePart.estTokens <= 0) return measuredParts;
+
+  const nativeBaselineParts = (input.nativeBaselineParts ?? []).filter(
+    (part) => part.estTokens > 0,
+  );
+
+  let hasNativeSystemPrompt = false;
+  let hasOpaqueInstructionSource = false;
+  let hasNativeSkill = false;
+  const existingInstructionPaths = new Set<string>();
+  const existingInstructionTitles = new Set<string>();
+  const existingMcpTitles = new Set<string>();
+  const existingMcpTexts: Array<string> = [];
+  const existingToolSchemas = new Set<string>();
+
+  for (const part of [...measuredParts, ...nativeBaselineParts]) {
+    if (part.wire === "system.prompt") {
+      hasNativeSystemPrompt = true;
+    } else if (part.wire === "system.instruction_source") {
+      const metaPath = extractInstructionSourceMetaPath(part.meta);
+      if (metaPath === null) {
+        hasOpaqueInstructionSource = true;
+      } else {
+        existingInstructionPaths.add(normalizeComparisonPath(metaPath));
+      }
+      const lowerTitle = part.title.trim().toLowerCase();
+      if (lowerTitle.length > 0) existingInstructionTitles.add(lowerTitle);
+    } else if (part.wire === "system.skill") {
+      hasNativeSkill = true;
+    } else if (part.wire === "system.mcp_server") {
+      const lowerTitle = part.title.trim().toLowerCase();
+      if (lowerTitle.length > 0) existingMcpTitles.add(lowerTitle);
+      if (part.text !== null && part.text.length > 0) existingMcpTexts.push(part.text);
+    } else if (part.wire === "tool.schema") {
+      const lowerTitle = part.title.trim().toLowerCase();
+      if (lowerTitle.length > 0) existingToolSchemas.add(lowerTitle);
+    }
+  }
+
+  const isDuplicateCandidate = (candidate: InternalPart): boolean => {
+    switch (candidate.wire) {
+      case "system.prompt":
+        return hasNativeSystemPrompt;
+      case "system.instruction_source": {
+        if (hasOpaqueInstructionSource) return true;
+        const candPath = extractInstructionSourceMetaPath(candidate.meta);
+        if (candPath !== null) {
+          return existingInstructionPaths.has(normalizeComparisonPath(candPath));
+        }
+        return existingInstructionTitles.has(candidate.title.trim().toLowerCase());
+      }
+      case "system.skill":
+        return hasNativeSkill;
+      case "system.mcp_server": {
+        const name = candidate.title.trim();
+        if (existingMcpTitles.has(name.toLowerCase())) return true;
+        return existingMcpTexts.some((text) => textMentionsIdentifier(text, name));
+      }
+      case "tool.schema":
+        return existingToolSchemas.has(candidate.title.trim().toLowerCase());
+      default:
+        return false;
+    }
+  };
+
+  const dedupedSystem = input.systemParts.filter(
+    (part) => part.estTokens > 0 && !isDuplicateCandidate(part),
+  );
+  const allSystemCandidates = [...nativeBaselineParts, ...dedupedSystem];
+  const dedupedTools = input.toolParts.filter(
+    (part) => part.estTokens > 0 && !isDuplicateCandidate(part),
+  );
+  const candidates = [...allSystemCandidates, ...dedupedTools];
+  if (candidates.length === 0) return measuredParts;
+
+  const baselineBudget = baselinePart.estTokens;
+  const candidateSum = candidates.reduce((sum, part) => sum + part.estTokens, 0);
+  const carvedSystemParts: Array<InternalPart> = [];
+  const carvedToolParts: Array<InternalPart> = [];
+  let residualBaseline: InternalPart | null = null;
+
+  if (candidateSum <= baselineBudget) {
+    for (const part of allSystemCandidates) {
+      carvedSystemParts.push({ ...part, meta: withEstimatedMeta(part.meta) });
+    }
+    for (const part of dedupedTools) {
+      carvedToolParts.push({ ...part, meta: withEstimatedMeta(part.meta) });
+    }
+    const residual = baselineBudget - candidateSum;
+    if (residual > 0) {
+      residualBaseline = {
+        ...baselinePart,
+        title: RESIDUAL_BASELINE_TITLE,
+        text: RESIDUAL_BASELINE_TEXT,
+        estTokens: residual,
+        meta: "measured",
+      };
+    }
+  } else {
+    const allocations = distributeIntegerTokens(
+      baselineBudget,
+      candidates.map((part) => part.estTokens),
+    );
+    for (let i = 0; i < candidates.length; i += 1) {
+      const allocated = allocations[i]!;
+      if (allocated <= 0) continue;
+      const part = candidates[i]!;
+      const carved: InternalPart = {
+        ...part,
+        estTokens: allocated,
+        meta: withEstimatedMeta(part.meta),
+      };
+      if (i < allSystemCandidates.length) {
+        carvedSystemParts.push(carved);
+      } else {
+        carvedToolParts.push(carved);
+      }
+    }
+  }
+
+  const remainingNative = measuredParts.filter((_, idx) => idx !== baselineIdx);
+  const firstNonSystemIdx = remainingNative.findIndex((part) => part.slot !== "system");
+  const leadingNativeSystem =
+    firstNonSystemIdx === -1 ? remainingNative : remainingNative.slice(0, firstNonSystemIdx);
+  const restNative = firstNonSystemIdx === -1 ? [] : remainingNative.slice(firstNonSystemIdx);
+
+  return [
+    ...carvedSystemParts,
+    ...(residualBaseline === null ? [] : [residualBaseline]),
+    ...leadingNativeSystem,
+    ...carvedToolParts,
+    ...restNative,
+  ];
 }
 
 function findGitRepoRoot(
@@ -1781,6 +1986,258 @@ const make = Effect.gen(function* () {
     }
   };
 
+  // Shared setup/tool part builder under the parent getThreadContext* span.
+  const buildSetupAndToolParts = Effect.fnUntraced(function* (input: {
+    readonly mode: "measured" | "reconstructed";
+    readonly driver: ProviderDriverKind;
+    readonly thread: OrchestrationV2AppThread;
+    readonly modelSelection: OrchestrationV2AppThread["modelSelection"];
+    readonly activeProviderThread: OrchestrationV2ProviderThread | null;
+    readonly settings: ServerSettings;
+    readonly resolvedTools: ReturnType<typeof resolveAgentTools>;
+    readonly providerSkills: ReadonlyArray<{
+      readonly name: string;
+      readonly description?: string | null | undefined;
+    }>;
+    readonly instructionSourceStats: ReadonlyArray<{
+      readonly sourceIdx: number;
+      readonly sourcePath: string;
+    }>;
+    readonly profileMcpNames: ReadonlyArray<string>;
+    readonly threadCwd: string | null;
+    readonly projectRoot: string | null;
+    readonly hasForge: boolean;
+  }) {
+    const systemParts: Array<InternalPart> = [];
+
+    // 1. Baseline system instructions (deterministic T3 prompt reconstruction).
+    const baselineText = buildBaselineInstructionText({
+      driver: input.driver,
+      thread: input.thread,
+      modelSelection: input.modelSelection,
+      activeProviderThread: input.activeProviderThread,
+      settings: input.settings,
+      cwd: input.threadCwd,
+      mode: input.mode,
+    });
+    if (baselineText.length > 0) {
+      systemParts.push(
+        makeTextPart({
+          partId: "sys:baseline:0",
+          slot: "system",
+          wire: "system.prompt",
+          role: "system",
+          cat: "baseline",
+          title: "T3 Code system instructions",
+          text: baselineText,
+        }),
+      );
+    }
+
+    // 2. Instruction sources explicitly reported by the provider (never scan undeclared files).
+    if (input.instructionSourceStats.length > 0) {
+      const { threadCwd, projectRoot } = input;
+      const canonicalThreadCwd =
+        threadCwd === null
+          ? null
+          : yield* fileSystem
+              .realPath(threadCwd)
+              .pipe(Effect.orElseSucceed(() => pathApi.resolve(threadCwd)));
+      const canonicalProjectRoot =
+        projectRoot === null
+          ? null
+          : yield* fileSystem
+              .realPath(projectRoot)
+              .pipe(Effect.orElseSucceed(() => pathApi.resolve(projectRoot)));
+      const canonicalRepoRoot = yield* findGitRepoRoot(
+        fileSystem,
+        pathApi,
+        canonicalThreadCwd ?? canonicalProjectRoot,
+      );
+      const homeDir = yield* HostProcess.HomeDirectory.pipe(Effect.orElseSucceed(() => ""));
+      const shortenGlobalPath = (file: string): string => {
+        if (
+          homeDir.length > 0 &&
+          (file === homeDir || file.startsWith(`${homeDir}${pathApi.sep}`))
+        ) {
+          return `~${file.slice(homeDir.length)}`;
+        }
+        return file;
+      };
+      for (const { sourceIdx, sourcePath } of input.instructionSourceStats) {
+        const content = yield* fileSystem.readFileString(sourcePath).pipe(Effect.option);
+        if (Option.isNone(content)) continue;
+        const canonicalSourcePath = yield* fileSystem
+          .realPath(sourcePath)
+          .pipe(Effect.orElseSucceed(() => pathApi.resolve(sourcePath)));
+        const inThreadCwd = isPathInsideRoot(pathApi, canonicalSourcePath, canonicalThreadCwd);
+        const inProjectRoot = isPathInsideRoot(pathApi, canonicalSourcePath, canonicalProjectRoot);
+        const inRepoRoot = isPathInsideRoot(pathApi, canonicalSourcePath, canonicalRepoRoot);
+        const isLocal = inThreadCwd || inProjectRoot || inRepoRoot;
+        const matchedRoot = inThreadCwd
+          ? canonicalThreadCwd
+          : inProjectRoot
+            ? canonicalProjectRoot
+            : inRepoRoot
+              ? canonicalRepoRoot
+              : null;
+        const title =
+          matchedRoot !== null
+            ? pathApi.relative(matchedRoot, canonicalSourcePath) || pathApi.basename(sourcePath)
+            : shortenGlobalPath(sourcePath);
+        systemParts.push(
+          makeTextPart({
+            partId: `sys:instr:${sourceIdx}`,
+            slot: "system",
+            wire: "system.instruction_source",
+            role: "system",
+            cat: isLocal ? "agents_local" : "agents_global",
+            title,
+            text: content.value,
+            meta: sourcePath,
+          }),
+        );
+      }
+    }
+
+    // 3. Skills (cached ProviderRegistry skills minus disabledSkills + setupSummary.skills).
+    const seenSkills = new Set<string>();
+    let skillIdx = 0;
+    for (const skill of input.providerSkills) {
+      const key = skill.name.toLowerCase();
+      if (seenSkills.has(key)) continue;
+      seenSkills.add(key);
+      const text = skill.description ? `${skill.name}: ${skill.description}` : skill.name;
+      systemParts.push(
+        makeTextPart({
+          partId: `sys:skill:${skillIdx}`,
+          slot: "system",
+          wire: "system.skill",
+          role: "system",
+          cat: "skills",
+          title: skill.name,
+          text,
+        }),
+      );
+      skillIdx += 1;
+    }
+    for (const skillName of input.activeProviderThread?.nativeMetadata?.setupSummary?.skills ??
+      []) {
+      const key = skillName.toLowerCase();
+      if (seenSkills.has(key) || isSkillDisabled(input.resolvedTools.disabledSkills, skillName)) {
+        continue;
+      }
+      seenSkills.add(key);
+      systemParts.push(
+        makeTextPart({
+          partId: `sys:skill:${skillIdx}`,
+          slot: "system",
+          wire: "system.skill",
+          role: "system",
+          cat: "skills",
+          title: skillName,
+          text: skillName,
+        }),
+      );
+      skillIdx += 1;
+    }
+
+    // 4. Enabled user / session MCP servers (metadata only; never fabricate unknown schemas).
+    const seenMcp = new Set<string>(["t3-code", "t3-code-direct"]);
+    let mcpIdx = 0;
+    for (const server of input.resolvedTools.servers) {
+      if (seenMcp.has(server.name)) continue;
+      seenMcp.add(server.name);
+      const summary = mcpServerTransportSummary(server.transport);
+      systemParts.push(
+        makeTextPart({
+          partId: `sys:mcp:${mcpIdx}`,
+          slot: "system",
+          wire: "system.mcp_server",
+          role: "system",
+          cat: "mcp",
+          title: server.name,
+          text: `${server.name} (${summary})`,
+          meta: summary,
+        }),
+      );
+      mcpIdx += 1;
+    }
+    for (const server of input.activeProviderThread?.nativeMetadata?.setupSummary?.mcpServers ??
+      []) {
+      if (seenMcp.has(server.name)) continue;
+      seenMcp.add(server.name);
+      const status = server.status ?? "connected";
+      systemParts.push(
+        makeTextPart({
+          partId: `sys:mcp:${mcpIdx}`,
+          slot: "system",
+          wire: "system.mcp_server",
+          role: "system",
+          cat: "mcp",
+          title: server.name,
+          text: `${server.name} (${status})`,
+          meta: status,
+        }),
+      );
+      mcpIdx += 1;
+    }
+    for (const name of input.profileMcpNames) {
+      if (name.length === 0 || seenMcp.has(name)) continue;
+      seenMcp.add(name);
+      systemParts.push(
+        makeTextPart({
+          partId: `sys:mcp:${mcpIdx}`,
+          slot: "system",
+          wire: "system.mcp_server",
+          role: "system",
+          cat: "mcp",
+          title: name,
+          text: `${name} (profile)`,
+          meta: "profile",
+        }),
+      );
+      mcpIdx += 1;
+    }
+
+    // 5. Tool catalog (`cm_catalog`): directly exposed T3 MCP tool schemas.
+    const isSubagent =
+      input.thread.delegatedFrom !== undefined || input.thread.lineage.parentThreadId !== null;
+    const exposedCatalog = listExposedT3McpToolsForThread({
+      driver: input.driver,
+      isSubagent,
+      agentFeedback: input.settings.agentFeedback.mode,
+      threadGroups: input.settings.threadGroupsEnabled,
+      hasForge: input.hasForge,
+    });
+    const toolParts: Array<InternalPart> = exposedCatalog.directTools.map((tool) => {
+      const schemaJson = JSON.stringify(
+        {
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+        },
+        null,
+        2,
+      );
+      return makeTextPart({
+        partId: `tool:t3:${tool.name}`,
+        slot: "tools",
+        wire: "tool.schema",
+        role: "tool",
+        cat: "cm_catalog",
+        title: tool.name,
+        text: schemaJson,
+        meta:
+          exposedCatalog.deferredCount > 0
+            ? `direct · ${exposedCatalog.deferredCount} deferred`
+            : "t3-code",
+      });
+    });
+
+    return { systemParts, toolParts } as const;
+  });
+
   // Shared computation used by both snapshot and lazy part reads.
   const computeThreadInsight = Effect.fnUntraced(function* (
     threadId: OrchestrationV2GetThreadContextInsightInput["threadId"],
@@ -1851,6 +2308,24 @@ const make = Effect.gen(function* () {
 
     const projectRoot = projectShell?.workspaceRoot ?? null;
     const threadCwd = records.thread.worktreePath ?? projectRoot;
+    const effectiveProviderInstanceId =
+      activeProviderThread?.providerInstanceId ?? records.thread.modelSelection.instanceId;
+    const effectiveModelSelection =
+      activeProviderThread?.nativeMetadata?.modelSelection ?? records.thread.modelSelection;
+    const antigravityProfileDir =
+      driver === "antigravity"
+        ? (yield* resolveAntigravityInstanceDirectories(stateDir, effectiveProviderInstanceId).pipe(
+            Effect.provideService(Digest.Digest, digest),
+            Effect.provideService(Path.Path, pathApi),
+          )).profile
+        : null;
+    const antigravityProfileMcpNames: ReadonlyArray<string> =
+      antigravityProfileDir === null
+        ? []
+        : yield* readAntigravityProfileMcpNames(antigravityProfileDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, pathApi),
+          );
     const resolvedTools = resolveAgentTools(
       settings,
       records.thread.projectId,
@@ -1862,12 +2337,9 @@ const make = Effect.gen(function* () {
       String(settings.enableAgentBrowserAccess),
       String(settings.enableAgentDeviceAccess),
       String(settings.threadGroupsEnabled),
+      antigravityProfileMcpNames.join(","),
     ].join("|");
 
-    const effectiveProviderInstanceId =
-      activeProviderThread?.providerInstanceId ?? records.thread.modelSelection.instanceId;
-    const effectiveModelSelection =
-      activeProviderThread?.nativeMetadata?.modelSelection ?? records.thread.modelSelection;
     const matchedProvider = providers.find(
       (provider) => provider.instanceId === effectiveProviderInstanceId,
     );
@@ -1883,6 +2355,7 @@ const make = Effect.gen(function* () {
       .join(",");
 
     const instructionSources = activeProviderThread?.nativeMetadata?.instructionSources ?? [];
+    const seenInstructionPaths = new Set<string>();
     const instructionSourceStats: Array<{
       readonly sourceIdx: number;
       readonly sourcePath: string;
@@ -1902,6 +2375,42 @@ const make = Effect.gen(function* () {
       }
       const mtimeMs = Option.isSome(info.value.mtime) ? info.value.mtime.value.getTime() : 0;
       instructionSourceStats.push({ sourceIdx, sourcePath, size, mtimeMs });
+      seenInstructionPaths.add(normalizeComparisonPath(sourcePath));
+      const canonicalPath = yield* fileSystem
+        .realPath(sourcePath)
+        .pipe(Effect.orElseSucceed(() => pathApi.resolve(sourcePath)));
+      seenInstructionPaths.add(normalizeComparisonPath(canonicalPath));
+    }
+    if (antigravityProfileDir !== null) {
+      let nextSourceIdx = instructionSources.length;
+      for (const fileName of ["GEMINI.md", "AGENTS.md"]) {
+        const candidatePath = pathApi.join(antigravityProfileDir, fileName);
+        const info = yield* fileSystem.stat(candidatePath).pipe(Effect.option);
+        if (Option.isNone(info)) continue;
+        const size = Number(info.value.size);
+        if (
+          info.value.type !== "File" ||
+          !Number.isFinite(size) ||
+          size <= 0 ||
+          size > MAX_INSTRUCTION_SOURCE_BYTES
+        ) {
+          continue;
+        }
+        const realSourcePath = yield* fileSystem
+          .realPath(candidatePath)
+          .pipe(Effect.orElseSucceed(() => pathApi.resolve(candidatePath)));
+        const normalizedReal = normalizeComparisonPath(realSourcePath);
+        if (seenInstructionPaths.has(normalizedReal)) continue;
+        seenInstructionPaths.add(normalizedReal);
+        const mtimeMs = Option.isSome(info.value.mtime) ? info.value.mtime.value.getTime() : 0;
+        instructionSourceStats.push({
+          sourceIdx: nextSourceIdx,
+          sourcePath: realSourcePath,
+          size,
+          mtimeMs,
+        });
+        nextSourceIdx += 1;
+      }
     }
     const instructionSourcesFingerprint = instructionSourceStats
       .map((entry) => `${entry.sourcePath}:${entry.size}:${entry.mtimeMs}`)
@@ -1967,6 +2476,33 @@ const make = Effect.gen(function* () {
     if (nativeTranscript !== undefined) {
       const measured = yield* nativeTranscriptReader.read(nativeTranscript);
       if (measured !== undefined) {
+        const hasCarvableBaseline = measured.parts.some(
+          (part) => part.partId === MEASURED_BASELINE_PART_ID && part.estTokens > 0,
+        );
+        let allParts: ReadonlyArray<InternalPart> = measured.parts;
+        if (hasCarvableBaseline) {
+          const { systemParts, toolParts } = yield* buildSetupAndToolParts({
+            mode: "measured",
+            driver,
+            thread: records.thread,
+            modelSelection: effectiveModelSelection,
+            activeProviderThread,
+            settings,
+            resolvedTools,
+            providerSkills,
+            instructionSourceStats,
+            profileMcpNames: antigravityProfileMcpNames,
+            threadCwd,
+            projectRoot,
+            hasForge,
+          });
+          allParts = carveMeasuredBaselineParts({
+            measuredParts: measured.parts,
+            nativeBaselineParts: measured.baselineSetupParts ?? [],
+            systemParts,
+            toolParts,
+          });
+        }
         const limits = resolveWindowLimits(activeProviderThread, sliced.activeTurns);
         const measuredWindow: ContextInsightWindow = {
           measuredTokens: measured.measuredTokens,
@@ -1993,7 +2529,7 @@ const make = Effect.gen(function* () {
             DateTime.formatIso(records.thread.updatedAt),
           window: measuredWindow,
           steps: measured.steps,
-          allParts: measured.parts,
+          allParts,
           codemodeInputTokens: measured.codemodeInputTokens,
           codemodeTotalTokens: measured.codemodeTotalTokens,
           mediaTotalBytes: measured.mediaTotalBytes,
@@ -2004,205 +2540,20 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const systemParts: Array<InternalPart> = [];
-
-    // 1. Baseline system instructions (deterministic T3 prompt reconstruction).
-    const baselineText = buildBaselineInstructionText({
+    const { systemParts, toolParts } = yield* buildSetupAndToolParts({
+      mode: "reconstructed",
       driver,
       thread: records.thread,
       modelSelection: effectiveModelSelection,
       activeProviderThread,
       settings,
-      cwd: threadCwd,
-    });
-    if (baselineText.length > 0) {
-      systemParts.push(
-        makeTextPart({
-          partId: "sys:baseline:0",
-          slot: "system",
-          wire: "system.prompt",
-          role: "system",
-          cat: "baseline",
-          title: "T3 Code system instructions",
-          text: baselineText,
-        }),
-      );
-    }
-
-    // 2. Instruction sources explicitly reported by the provider (never scan undeclared files).
-    const canonicalThreadCwd =
-      threadCwd === null
-        ? null
-        : yield* fileSystem
-            .realPath(threadCwd)
-            .pipe(Effect.orElseSucceed(() => pathApi.resolve(threadCwd)));
-    const canonicalProjectRoot =
-      projectRoot === null
-        ? null
-        : yield* fileSystem
-            .realPath(projectRoot)
-            .pipe(Effect.orElseSucceed(() => pathApi.resolve(projectRoot)));
-    const canonicalRepoRoot = yield* findGitRepoRoot(
-      fileSystem,
-      pathApi,
-      canonicalThreadCwd ?? canonicalProjectRoot,
-    );
-    const homeDir = yield* HostProcess.HomeDirectory.pipe(Effect.orElseSucceed(() => ""));
-    const shortenGlobalPath = (file: string): string => {
-      if (homeDir.length > 0 && (file === homeDir || file.startsWith(`${homeDir}${pathApi.sep}`))) {
-        return `~${file.slice(homeDir.length)}`;
-      }
-      return file;
-    };
-    for (const { sourceIdx, sourcePath } of instructionSourceStats) {
-      const content = yield* fileSystem.readFileString(sourcePath).pipe(Effect.option);
-      if (Option.isNone(content)) continue;
-      const canonicalSourcePath = yield* fileSystem
-        .realPath(sourcePath)
-        .pipe(Effect.orElseSucceed(() => pathApi.resolve(sourcePath)));
-      const inThreadCwd = isPathInsideRoot(pathApi, canonicalSourcePath, canonicalThreadCwd);
-      const inProjectRoot = isPathInsideRoot(pathApi, canonicalSourcePath, canonicalProjectRoot);
-      const inRepoRoot = isPathInsideRoot(pathApi, canonicalSourcePath, canonicalRepoRoot);
-      const isLocal = inThreadCwd || inProjectRoot || inRepoRoot;
-      const matchedRoot = inThreadCwd
-        ? canonicalThreadCwd
-        : inProjectRoot
-          ? canonicalProjectRoot
-          : inRepoRoot
-            ? canonicalRepoRoot
-            : null;
-      const title =
-        matchedRoot !== null
-          ? pathApi.relative(matchedRoot, canonicalSourcePath) || pathApi.basename(sourcePath)
-          : shortenGlobalPath(sourcePath);
-      systemParts.push(
-        makeTextPart({
-          partId: `sys:instr:${sourceIdx}`,
-          slot: "system",
-          wire: "system.instruction_source",
-          role: "system",
-          cat: isLocal ? "agents_local" : "agents_global",
-          title,
-          text: content.value,
-          meta: sourcePath,
-        }),
-      );
-    }
-
-    // 3. Skills (cached ProviderRegistry skills minus disabledSkills + setupSummary.skills).
-    const seenSkills = new Set<string>();
-    let skillIdx = 0;
-    for (const skill of providerSkills) {
-      const key = skill.name.toLowerCase();
-      if (seenSkills.has(key)) continue;
-      seenSkills.add(key);
-      const text = skill.description ? `${skill.name}: ${skill.description}` : skill.name;
-      systemParts.push(
-        makeTextPart({
-          partId: `sys:skill:${skillIdx}`,
-          slot: "system",
-          wire: "system.skill",
-          role: "system",
-          cat: "skills",
-          title: skill.name,
-          text,
-        }),
-      );
-      skillIdx += 1;
-    }
-    for (const skillName of activeProviderThread?.nativeMetadata?.setupSummary?.skills ?? []) {
-      const key = skillName.toLowerCase();
-      if (seenSkills.has(key) || isSkillDisabled(resolvedTools.disabledSkills, skillName)) {
-        continue;
-      }
-      seenSkills.add(key);
-      systemParts.push(
-        makeTextPart({
-          partId: `sys:skill:${skillIdx}`,
-          slot: "system",
-          wire: "system.skill",
-          role: "system",
-          cat: "skills",
-          title: skillName,
-          text: skillName,
-        }),
-      );
-      skillIdx += 1;
-    }
-
-    // 4. Enabled user / session MCP servers (metadata only; never fabricate unknown schemas).
-    const seenMcp = new Set<string>(["t3-code", "t3-code-direct"]);
-    let mcpIdx = 0;
-    for (const server of resolvedTools.servers) {
-      if (seenMcp.has(server.name)) continue;
-      seenMcp.add(server.name);
-      const summary = mcpServerTransportSummary(server.transport);
-      systemParts.push(
-        makeTextPart({
-          partId: `sys:mcp:${mcpIdx}`,
-          slot: "system",
-          wire: "system.mcp_server",
-          role: "system",
-          cat: "mcp",
-          title: server.name,
-          text: `${server.name} (${summary})`,
-          meta: summary,
-        }),
-      );
-      mcpIdx += 1;
-    }
-    for (const server of activeProviderThread?.nativeMetadata?.setupSummary?.mcpServers ?? []) {
-      if (seenMcp.has(server.name)) continue;
-      seenMcp.add(server.name);
-      const status = server.status ?? "connected";
-      systemParts.push(
-        makeTextPart({
-          partId: `sys:mcp:${mcpIdx}`,
-          slot: "system",
-          wire: "system.mcp_server",
-          role: "system",
-          cat: "mcp",
-          title: server.name,
-          text: `${server.name} (${status})`,
-          meta: status,
-        }),
-      );
-      mcpIdx += 1;
-    }
-
-    // 5. Tool catalog (`cm_catalog`): directly exposed T3 MCP tool schemas.
-    const isSubagent =
-      records.thread.delegatedFrom !== undefined || records.thread.lineage.parentThreadId !== null;
-    const exposedCatalog = listExposedT3McpToolsForThread({
-      driver,
-      isSubagent,
-      agentFeedback: settings.agentFeedback.mode,
-      threadGroups: settings.threadGroupsEnabled,
-      hasForge: projectShell?.repositoryIdentity !== undefined,
-    });
-    const toolParts: Array<InternalPart> = exposedCatalog.directTools.map((tool) => {
-      const schemaJson = JSON.stringify(
-        {
-          name: tool.name,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
-        },
-        null,
-        2,
-      );
-      return makeTextPart({
-        partId: `tool:t3:${tool.name}`,
-        slot: "tools",
-        wire: "tool.schema",
-        role: "tool",
-        cat: "cm_catalog",
-        title: tool.name,
-        text: schemaJson,
-        meta:
-          exposedCatalog.deferredCount > 0
-            ? `direct · ${exposedCatalog.deferredCount} deferred`
-            : "t3-code",
-      });
+      resolvedTools,
+      providerSkills,
+      instructionSourceStats,
+      profileMcpNames: antigravityProfileMcpNames,
+      threadCwd,
+      projectRoot,
+      hasForge,
     });
 
     // 6. Session messages and tool items in active window.

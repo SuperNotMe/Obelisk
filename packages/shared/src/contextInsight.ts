@@ -216,7 +216,10 @@ function roundPctTwoDecimals(value: number): number {
 }
 
 /** Deterministic Hamilton / largest-remainder integer distribution preserving `sum === total`. */
-function distributeIntegerTokens(total: number, weights: ReadonlyArray<number>): Array<number> {
+export function distributeIntegerTokens(
+  total: number,
+  weights: ReadonlyArray<number>,
+): Array<number> {
   const count = weights.length;
   if (count === 0) return [];
   const safeTotal = Math.max(0, Math.round(total));

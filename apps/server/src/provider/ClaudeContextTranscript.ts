@@ -20,6 +20,7 @@ import {
   makeLruCache,
   type MeasuredTranscriptContext,
   type MeasuredTranscriptFingerprint,
+  type MeasuredTranscriptPart,
   numberOrZero,
   type ParsedTranscriptImage,
   pickStringArg,
@@ -66,12 +67,12 @@ const NOTICE_TOOLS = new Set([
 
 // Internal diagnostic/metadata snapshots written to Claude transcripts that are not injected as new prompt entries.
 const IGNORED_ATTACHMENT_TYPES = new Set([
-  "prompt_snapshot",
   "credential_org",
   "model",
   "auto_mode",
   "command_permissions",
 ]);
+const SYSTEM_PROMPT_DYNAMIC_BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
 const BASELINE_ATTACHMENT_TYPES = new Set([
   "deferred_tools_delta",
   "deferred_tools_record",
@@ -104,6 +105,12 @@ interface ParsedClaudeInstructionFile {
   readonly estTokens: number;
 }
 
+interface ParsedClaudePromptSegment {
+  readonly textPreview: string;
+  readonly chars: number;
+  readonly estTokens: number;
+}
+
 interface RecordChainLinks {
   readonly uuid?: string;
   readonly parentUuid?: string;
@@ -113,6 +120,11 @@ interface RecordChainLinks {
 type ParsedClaudeRecord = RecordChainLinks &
   (
     | { readonly kind: "link" }
+    | {
+        readonly kind: "prompt_snapshot";
+        readonly builtin?: ParsedClaudePromptSegment;
+        readonly t3?: ParsedClaudePromptSegment;
+      }
     | {
         readonly kind: "compaction";
         readonly timestamp?: string;
@@ -520,6 +532,46 @@ function parseClaudeLine(lineText: string): ParsedClaudeRecord | undefined {
     if (attachmentType.length === 0 || IGNORED_ATTACHMENT_TYPES.has(attachmentType)) {
       return linkFallback();
     }
+    if (attachmentType === "prompt_snapshot") {
+      if (!Array.isArray(att.systemPrompt)) return linkFallback();
+      const builtinSegments: Array<string> = [];
+      const t3Segments: Array<string> = [];
+      for (const rawSeg of att.systemPrompt) {
+        if (typeof rawSeg !== "string") continue;
+        const trimmed = rawSeg.trim();
+        if (trimmed.length === 0 || trimmed === SYSTEM_PROMPT_DYNAMIC_BOUNDARY) continue;
+        if (rawSeg.includes("<runtime_info>") || rawSeg.includes("## T3 Code")) {
+          t3Segments.push(rawSeg);
+        } else {
+          builtinSegments.push(rawSeg);
+        }
+      }
+      const builtinText = builtinSegments.join("\n\n");
+      const t3Text = t3Segments.join("\n\n");
+      if (builtinText.length === 0 && t3Text.length === 0) return linkFallback();
+      return {
+        ...links,
+        kind: "prompt_snapshot",
+        ...(builtinText.length === 0
+          ? {}
+          : {
+              builtin: {
+                textPreview: retainPreviewText(builtinText),
+                chars: builtinText.length,
+                estTokens: estimateContextTokens(builtinText),
+              },
+            }),
+        ...(t3Text.length === 0
+          ? {}
+          : {
+              t3: {
+                textPreview: retainPreviewText(t3Text),
+                chars: t3Text.length,
+                estTokens: estimateContextTokens(t3Text),
+              },
+            }),
+      };
+    }
     const instructionFiles =
       attachmentType === "instructions" ? extractInstructionFiles(att) : undefined;
     const text = extractAttachmentText(att, attachmentType);
@@ -672,10 +724,18 @@ function buildMeasuredContextFromClaudeRecords(
     { readonly inputId: string; readonly toolUse: ParsedClaudeToolUse }
   >();
   let pendingCompactionEntryIndex: number | null = null;
+  let latestPromptSnapshot:
+    | Extract<ParsedClaudeRecord, { readonly kind: "prompt_snapshot" }>
+    | undefined;
 
   for (let idx = 0; idx < records.length; idx += 1) {
     const rec = records[idx]!;
     if (rec.kind === "link") continue;
+
+    if (rec.kind === "prompt_snapshot") {
+      latestPromptSnapshot = rec;
+      continue;
+    }
 
     if (rec.kind === "compaction") {
       entries.push({
@@ -895,11 +955,71 @@ function buildMeasuredContextFromClaudeRecords(
     }
   }
 
+  const baselineSetupParts: Array<MeasuredTranscriptPart> = [];
+  if (latestPromptSnapshot !== undefined) {
+    const { builtin, t3 } = latestPromptSnapshot;
+    if (builtin !== undefined && t3 !== undefined) {
+      baselineSetupParts.push(
+        {
+          partId: "claude:system_prompt",
+          slot: "system",
+          wire: "system.base_instructions",
+          role: "system",
+          cat: "baseline",
+          title: "Claude system prompt",
+          text: builtin.textPreview,
+          chars: builtin.chars,
+          estTokens: builtin.estTokens,
+          meta: "prompt_snapshot",
+        },
+        {
+          partId: "claude:t3_instructions",
+          slot: "system",
+          wire: "system.prompt",
+          role: "system",
+          cat: "baseline",
+          title: "T3 Code system instructions",
+          text: t3.textPreview,
+          chars: t3.chars,
+          estTokens: t3.estTokens,
+          meta: "prompt_snapshot",
+        },
+      );
+    } else if (builtin !== undefined) {
+      baselineSetupParts.push({
+        partId: "claude:system_prompt",
+        slot: "system",
+        wire: "system.prompt",
+        role: "system",
+        cat: "baseline",
+        title: "Claude system prompt",
+        text: builtin.textPreview,
+        chars: builtin.chars,
+        estTokens: builtin.estTokens,
+        meta: "prompt_snapshot",
+      });
+    } else if (t3 !== undefined) {
+      baselineSetupParts.push({
+        partId: "claude:t3_instructions",
+        slot: "system",
+        wire: "system.prompt",
+        role: "system",
+        cat: "baseline",
+        title: "T3 Code system instructions",
+        text: t3.textPreview,
+        chars: t3.chars,
+        estTokens: t3.estTokens,
+        meta: "prompt_snapshot",
+      });
+    }
+  }
+
   return buildMeasuredTranscriptContext({
     fingerprint,
     entries,
     requests,
     hiddenOutputRetention: "full",
+    ...(baselineSetupParts.length > 0 ? { baselineSetupParts } : {}),
   });
 }
 
