@@ -311,6 +311,7 @@ import { IssueGlyph } from "~/components/issue/issuePresentation";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { threadRecentUse } from "@t3tools/shared/paletteSearch";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
+import { ContextProgressRing } from "./context/ContextProgressRing";
 
 const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
 const ADD_PROJECT_ENTRY_GROUP = "add-project";
@@ -1833,6 +1834,28 @@ function OpenCommandPaletteDialog(props: {
       icon: <BotIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
         useRightPanelStore.getState().open(threadRef, "subagents");
+      },
+    });
+  }
+
+  const activeThreadProviderInstanceId =
+    activeThread?.runtime?.providerInstanceId ?? activeThread?.modelSelection.instanceId;
+  if (
+    activeThread != null &&
+    providersByEnvironment
+      .get(activeThread.environmentId)
+      ?.find((provider) => provider.instanceId === activeThreadProviderInstanceId)
+      ?.supportsContextInsight === true
+  ) {
+    const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    actionItems.push({
+      kind: "action",
+      value: "action:open-thread-context",
+      searchTerms: ["context", "tokens", "window", "usage", "prompt", "raw", "panel"],
+      title: gt`Show context`,
+      icon: <ContextProgressRing percent={30} variant="indicator" className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        useRightPanelStore.getState().open(threadRef, "context");
       },
     });
   }

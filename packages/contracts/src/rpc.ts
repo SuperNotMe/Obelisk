@@ -303,6 +303,7 @@ import {
   RelayClientInstallProgressEventSchema,
   RelayClientStatusSchema,
 } from "./relayClient.ts";
+import { OrchestrationV2ContextInsightError } from "./contextInsight.ts";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationGetWorkflowScriptError,
@@ -2452,6 +2453,24 @@ const WsOrchestrationV2GetTurnItemRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.get
   error: Schema.Union([OrchestrationV2GetThreadProjectionError, EnvironmentAuthorizationError]),
 });
 
+const WsOrchestrationV2GetThreadContextInsightRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.getThreadContextInsight,
+  {
+    payload: OrchestrationV2RpcSchemas.getThreadContextInsight.input,
+    success: OrchestrationV2RpcSchemas.getThreadContextInsight.output,
+    error: Schema.Union([OrchestrationV2ContextInsightError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsOrchestrationV2GetThreadContextPartRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.getThreadContextPart,
+  {
+    payload: OrchestrationV2RpcSchemas.getThreadContextPart.input,
+    success: OrchestrationV2RpcSchemas.getThreadContextPart.output,
+    error: Schema.Union([OrchestrationV2ContextInsightError, EnvironmentAuthorizationError]),
+  },
+);
+
 const WsOrchestrationV2LaunchThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.launchThread, {
   payload: OrchestrationV2RpcSchemas.launchThread.input,
   success: OrchestrationV2RpcSchemas.launchThread.output,
@@ -2964,6 +2983,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2StopWorkflowRpc,
   WsOrchestrationV2ForceStopThreadRpc,
   WsOrchestrationV2GetTurnItemRpc,
+  WsOrchestrationV2GetThreadContextInsightRpc,
+  WsOrchestrationV2GetThreadContextPartRpc,
   WsOrchestrationV2GetTurnDiffRpc,
   WsOrchestrationV2GetFullThreadDiffRpc,
   WsOrchestrationV2SearchThreadsRpc,

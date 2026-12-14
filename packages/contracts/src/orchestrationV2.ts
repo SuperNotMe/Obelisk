@@ -1,3 +1,9 @@
+import {
+  ContextInsightPartPayload,
+  OrchestrationV2GetThreadContextInsightInput,
+  OrchestrationV2GetThreadContextPartInput,
+  ThreadContextInsightSnapshot,
+} from "./contextInsight.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import { withCompactShellWire } from "./orchestrationV2ShellWire.ts";
@@ -1344,6 +1350,24 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   ),
   /** MCP app notes already in the Claude session's history: note key to a digest of its text. */
   claudeDeliveredAppContext: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  instructionSources: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  setupSummary: Schema.optional(
+    Schema.Struct({
+      tools: Schema.optional(Schema.Array(Schema.String)),
+      mcpServers: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            name: Schema.String,
+            status: Schema.optional(Schema.String),
+          }),
+        ),
+      ),
+      skills: Schema.optional(Schema.Array(Schema.String)),
+      slashCommands: Schema.optional(Schema.Array(Schema.String)),
+      agents: Schema.optional(Schema.Array(Schema.String)),
+      plugins: Schema.optional(Schema.Array(Schema.String)),
+    }),
+  ),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
@@ -4362,6 +4386,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
   getTurnItem: "orchestration.getTurnItem",
+  getThreadContextInsight: "orchestration.getThreadContextInsight",
+  getThreadContextPart: "orchestration.getThreadContextPart",
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
@@ -5221,6 +5247,14 @@ export const OrchestrationV2RpcSchemas = {
   getTurnItem: {
     input: OrchestrationV2GetTurnItemInput,
     output: OrchestrationV2GetTurnItemResult,
+  },
+  getThreadContextInsight: {
+    input: OrchestrationV2GetThreadContextInsightInput,
+    output: ThreadContextInsightSnapshot,
+  },
+  getThreadContextPart: {
+    input: OrchestrationV2GetThreadContextPartInput,
+    output: ContextInsightPartPayload,
   },
   launchThread: {
     input: OrchestrationV2ThreadLaunchInput,

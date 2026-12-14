@@ -5712,6 +5712,66 @@ describe("ClaudeAdapterV2 streaming, thinking, tool outputs, errors, usage & com
   );
 
   it.effect(
+    "exposes queried autoCompactThreshold without backgroundCompactionEnabled and persists system/init setupSummary",
+    () =>
+      Effect.gen(function* () {
+        const thresholdRead = yield* Deferred.make<void>();
+        const h = yield* makeClaudeHarness({
+          query: {
+            autoCompactThreshold: Deferred.succeed(thresholdRead, undefined).pipe(
+              Effect.as(167_000),
+            ),
+          },
+        });
+        yield* h.startTurn("Hello.");
+        yield* h.claude.emitInit({
+          tools: ["Bash", "Read"],
+          mcp_servers: [{ name: "linear", status: "connected" }],
+          skills: ["review"],
+          slash_commands: ["compact"],
+          agents: ["research"],
+          plugins: ["t3-plugin"],
+        });
+        yield* h.claude.emitAndWait(
+          F.assistantText("Working.", {
+            messageId: "msg_1",
+            usage: {
+              input_tokens: 1_200,
+              output_tokens: 80,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 400,
+            },
+          }),
+        );
+        yield* Deferred.await(thresholdRead);
+        yield* h.claude.emitResult({ result: "Done." });
+        yield* h.awaitTerminal(1);
+
+        const thresholds = h.harness
+          .eventsOf("provider_turn.updated")
+          .flatMap((e) =>
+            e.providerTurn.tokenUsage?.autoCompactThreshold !== undefined
+              ? [e.providerTurn.tokenUsage.autoCompactThreshold]
+              : [],
+          );
+        assert.include(thresholds, 167_000);
+
+        const latestSetup = h.harness
+          .eventsOf("provider_thread.updated")
+          .findLast((e) => e.providerThread.nativeMetadata?.setupSummary !== undefined)
+          ?.providerThread.nativeMetadata?.setupSummary;
+        assert.deepEqual(latestSetup, {
+          tools: ["Bash", "Read"],
+          mcpServers: [{ name: "linear", status: "connected" }],
+          skills: ["review"],
+          slashCommands: ["compact"],
+          agents: ["research"],
+          plugins: ["t3-plugin"],
+        });
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
     "runs native compaction and keeps its context watermark separate from billed usage",
     () =>
       Effect.gen(function* () {

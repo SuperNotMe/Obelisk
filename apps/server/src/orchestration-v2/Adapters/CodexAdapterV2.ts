@@ -333,6 +333,7 @@ function canReuseCodexContextUsage(previous: ModelSelection, next: ModelSelectio
 export function codexProviderTurnTokenUsage(
   tokenUsage: CodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
   updatedAt: string,
+  autoCompactThreshold?: number,
 ) {
   return {
     usedTokens: Math.max(0, tokenUsage.last.totalTokens),
@@ -341,6 +342,11 @@ export function codexProviderTurnTokenUsage(
     cachedInputTokens: Math.max(0, tokenUsage.last.cachedInputTokens),
     outputTokens: Math.max(0, tokenUsage.last.outputTokens),
     reasoningOutputTokens: Math.max(0, tokenUsage.last.reasoningOutputTokens),
+    ...(autoCompactThreshold !== undefined &&
+    Number.isFinite(autoCompactThreshold) &&
+    autoCompactThreshold > 0
+      ? { autoCompactThreshold: Math.round(autoCompactThreshold) }
+      : {}),
     updatedAt,
   };
 }
@@ -1174,6 +1180,27 @@ const getNativeThreadId = Effect.fn("CodexAdapterV2.getNativeThreadId")(function
   return nativeThreadId;
 });
 
+function normalizeCodexInstructionSources(
+  sources: ReadonlyArray<string> | null | undefined,
+): ReadonlyArray<string> | undefined {
+  if (!sources || sources.length === 0) return undefined;
+  const seen = new Set<string>();
+  const cleaned: Array<string> = [];
+  for (const source of sources) {
+    const trimmed = source.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function normalizeCodexAutoCompactLimit(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : undefined;
+}
+
 function providerThreadFromCodexThread(input: {
   readonly appThreadId: ThreadId | null;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
@@ -1186,8 +1213,10 @@ function providerThreadFromCodexThread(input: {
     readonly id: string;
     readonly updatedAt: number;
   };
+  readonly instructionSources?: ReadonlyArray<string> | null | undefined;
   readonly forkedFrom?: OrchestrationV2ProviderThread["forkedFrom"];
 }): OrchestrationV2ProviderThread {
+  const instructionSources = normalizeCodexInstructionSources(input.instructionSources);
   return {
     id: input.idAllocator.derive.providerThread({
       driver: CODEX_PROVIDER,
@@ -1209,6 +1238,7 @@ function providerThreadFromCodexThread(input: {
     lastRunOrdinal: null,
     handoffIds: [],
     forkedFrom: input.forkedFrom ?? null,
+    ...(instructionSources === undefined ? {} : { nativeMetadata: { instructionSources } }),
     createdAt: codexTimestamp(input.thread.createdAt),
     updatedAt: codexTimestamp(input.thread.updatedAt),
   };
@@ -2006,7 +2036,10 @@ function codexUserMcpServers(
 }
 
 const decodeCodexResumeMetadata = Schema.decodeUnknownEffect(
-  Schema.Struct({ thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }) }),
+  Schema.Struct({
+    thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }),
+    instructionSources: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  }),
 );
 
 const CodexChildSelection = Schema.Struct({
@@ -2609,6 +2642,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 },
               }),
             );
+        const autoCompactLimitByCwd = new Map<string, number>();
+        const autoCompactLimitByThread = new Map<string, number>();
+        const recordAutoCompactLimit = (
+          cwd: string | null | undefined,
+          limit: number | null | undefined,
+          nativeThreadId?: string,
+        ) => {
+          const normalized = normalizeCodexAutoCompactLimit(limit);
+          const cwdKey = cwd ?? "";
+          if (normalized === undefined) {
+            autoCompactLimitByCwd.delete(cwdKey);
+            if (nativeThreadId !== undefined) autoCompactLimitByThread.delete(nativeThreadId);
+          } else {
+            autoCompactLimitByCwd.set(cwdKey, normalized);
+            if (nativeThreadId !== undefined)
+              autoCompactLimitByThread.set(nativeThreadId, normalized);
+          }
+        };
         // Read per thread: a workspace's project config can add its own servers.
         const readMcpServerNames = (cwd: string | null | undefined) =>
           ensureInitialized.pipe(
@@ -2618,7 +2669,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 includeLayers: false,
               }),
             ),
-            Effect.map((response) => codexMcpServerNames(response.config.mcp_servers)),
+            Effect.map((response) => {
+              recordAutoCompactLimit(cwd, response.config.model_auto_compact_token_limit);
+              return codexMcpServerNames(response.config.mcp_servers);
+            }),
             Effect.catch(() =>
               Effect.logDebug("Codex config read failed.").pipe(
                 Effect.as(NO_CODEX_MCP_SERVER_NAMES),
@@ -5941,6 +5995,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 tokenUsage: codexProviderTurnTokenUsage(
                   payload.tokenUsage,
                   DateTime.formatIso(now),
+                  autoCompactLimitByThread.get(payload.threadId) ??
+                    autoCompactLimitByCwd.get(context.input.runtimePolicy.cwd ?? ""),
                 ),
               },
             });
@@ -8832,6 +8888,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 withAppServerDeadline("config/read"),
               );
             const configuredReasoningSummary = config?.model_reasoning_summary ?? undefined;
+            if (config !== undefined) {
+              recordAutoCompactLimit(
+                turnInput.runtimePolicy.cwd,
+                config.model_auto_compact_token_limit,
+                threadId,
+              );
+            }
             const mcpServerNames =
               config === undefined ? undefined : codexMcpServerNames(config.mcp_servers);
             const pinned = loadedConfig.get(threadId);
@@ -9519,6 +9582,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   providerSessionId: input.providerSessionId,
                   providerInstanceId: adapterOptions.instanceId,
                   thread: response.thread,
+                  instructionSources: response.instructionSources,
                 }),
               ),
               withAppServerDeadline("thread/start"),
@@ -9599,6 +9663,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               );
               if (restartLoad !== undefined) restartLoad.loaded = true;
+              const resumedInstructionSources = normalizeCodexInstructionSources(
+                response.instructionSources,
+              );
+              const resumedNativeMetadata =
+                resumedInstructionSources === undefined
+                  ? threadInput.providerThread.nativeMetadata
+                  : {
+                      ...threadInput.providerThread.nativeMetadata,
+                      instructionSources: resumedInstructionSources,
+                    };
               const resumed = {
                 ...threadInput.providerThread,
                 providerSessionId: input.providerSessionId,
@@ -9610,6 +9684,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   strength: "strong",
                 },
                 nativeConversationHeadRef: threadInput.providerThread.nativeConversationHeadRef,
+                ...(resumedNativeMetadata === undefined
+                  ? {}
+                  : { nativeMetadata: resumedNativeMetadata }),
                 updatedAt: codexTimestamp(response.thread.updatedAt),
               } satisfies OrchestrationV2ProviderThread;
               rootProviderThreads.set(nativeThreadId, resumed);
@@ -10912,6 +10989,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 providerSessionId: input.providerSessionId,
                 providerInstanceId: adapterOptions.instanceId,
                 thread: forkedThread,
+                instructionSources:
+                  threadInput.sourceProviderThread.nativeMetadata?.instructionSources,
                 forkedFrom: {
                   providerThreadId: threadInput.sourceProviderThread.id,
                   ...(threadInput.providerTurnId === undefined

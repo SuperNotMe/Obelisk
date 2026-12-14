@@ -111,6 +111,7 @@ export interface ServerProviderPresentation {
   readonly badgeLabel?: string;
   readonly showInteractionModeToggle?: boolean;
   readonly reportsContextWindow?: boolean;
+  readonly supportsContextInsight?: boolean;
   readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
   readonly supportsConversationRollback?: boolean;
 }
@@ -316,6 +317,9 @@ export function buildServerProvider(input: {
       : {}),
     ...(typeof input.presentation.reportsContextWindow === "boolean"
       ? { reportsContextWindow: input.presentation.reportsContextWindow }
+      : {}),
+    ...(typeof input.presentation.supportsContextInsight === "boolean"
+      ? { supportsContextInsight: input.presentation.supportsContextInsight }
       : {}),
     ...(input.presentation.supportedRuntimeModes === undefined
       ? {}

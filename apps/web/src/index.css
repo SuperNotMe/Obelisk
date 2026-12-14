@@ -2873,3 +2873,25 @@ code {
 .messages-timeline-scroll:focus-visible {
   outline: none;
 }
+
+/* The Context panel's surface ladder, derived from the active theme. Its classes and its
+   computed chart palette (contextPalette.ts) both read these, so they always agree. */
+[data-context-insight] {
+  --ctx-bg: var(--background);
+  --ctx-surface-1: color-mix(in srgb, var(--foreground) 3.5%, var(--background));
+  --ctx-surface-2: color-mix(in srgb, var(--foreground) 6%, var(--background));
+  --ctx-surface-3: color-mix(in srgb, var(--foreground) 9.5%, var(--background));
+  --ctx-surface-4: color-mix(in srgb, var(--foreground) 14%, var(--background));
+  --ctx-surface-hover: color-mix(in srgb, var(--foreground) 4.5%, transparent);
+  --ctx-surface-press: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --ctx-surface-inverse: var(--foreground);
+  --ctx-border-weak: color-mix(in srgb, var(--foreground) 8%, var(--background));
+  --ctx-border-base: color-mix(in srgb, var(--foreground) 12%, var(--background));
+  --ctx-border-strong: color-mix(in srgb, var(--foreground) 26%, var(--background));
+  --ctx-text-chrome: var(--foreground);
+  --ctx-text-muted: var(--muted-foreground);
+  --ctx-text-weak: color-mix(in srgb, var(--muted-foreground) 86%, var(--background));
+  --ctx-text-faint: color-mix(in srgb, var(--muted-foreground) 70%, var(--background));
+  --ctx-icon-base: color-mix(in srgb, var(--foreground) 62%, var(--background));
+  --ctx-icon-weak: var(--ctx-text-faint);
+}

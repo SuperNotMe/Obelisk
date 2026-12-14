@@ -2,7 +2,13 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { EnvironmentId, McpServerName, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 
-import { acpMcpContext, acpUnnamedTextEndsInsideCode } from "./adapter.ts";
+import {
+  acpMcpContext,
+  acpMergePerTurnContextUsage,
+  acpPerTurnPromptUsage,
+  acpPerTurnTokenUsageSnapshot,
+  acpUnnamedTextEndsInsideCode,
+} from "./adapter.ts";
 
 describe("acpMcpContext", () => {
   it("reaches gateway-routed servers over the stdio bridge when the agent takes no HTTP", () => {
@@ -62,5 +68,78 @@ describe("acpUnnamedTextEndsInsideCode", () => {
     expect(acpUnnamedTextEndsInsideCode("I'll search **/*.ts for usages.")).toBe(false);
     expect(acpUnnamedTextEndsInsideCode("Checking")).toBe(false);
     expect(acpUnnamedTextEndsInsideCode("")).toBe(false);
+  });
+});
+
+describe("acp per-turn usage backfill", () => {
+  it("backfills PromptResponse cache metrics while preserving usage_update usedTokens", () => {
+    const usageUpdate = { usedTokens: 12_000, maxTokens: 1_048_576 };
+    // Multi-step turn billed 36k input (24k cached + 12k new) across tool steps,
+    // while actual context window occupancy from usage_update is 12k.
+    const turnUsage = acpPerTurnPromptUsage(
+      {
+        totalTokens: 36_600,
+        inputTokens: 12_000,
+        cachedReadTokens: 24_000,
+        outputTokens: 600,
+        thoughtTokens: 150,
+      },
+      false,
+      "completed",
+      true,
+    );
+    expect(turnUsage).toEqual({
+      usageScope: "main_agent",
+      usageStatus: "complete",
+      hasSubagents: false,
+      inputTokens: 36_000,
+      cachedInputTokens: 24_000,
+      outputTokens: 600,
+      reasoningTokens: 150,
+    });
+
+    const mergedContextUsage = acpMergePerTurnContextUsage(usageUpdate, turnUsage);
+    expect(mergedContextUsage).toEqual({
+      usedTokens: 12_000,
+      maxTokens: 1_048_576,
+      inputTokens: 36_000,
+      cachedInputTokens: 24_000,
+      outputTokens: 600,
+      reasoningOutputTokens: 150,
+    });
+
+    const turnSnapshot = acpPerTurnTokenUsageSnapshot(
+      mergedContextUsage,
+      turnUsage,
+      "2026-12-13T10:00:00.000Z",
+    );
+    expect(turnSnapshot).toEqual({
+      usedTokens: 12_000,
+      maxTokens: 1_048_576,
+      inputTokens: 36_000,
+      cachedInputTokens: 24_000,
+      outputTokens: 600,
+      reasoningOutputTokens: 150,
+      updatedAt: "2026-12-13T10:00:00.000Z",
+    });
+
+    // Without usage_update, PromptResponse totals must not be fabricated into usedTokens.
+    expect(
+      acpPerTurnTokenUsageSnapshot(null, turnUsage, "2026-12-13T10:00:00.000Z"),
+    ).toBeUndefined();
+
+    // A later turn without cachedInputTokens clears the previous turn's stale cache fields.
+    const nextTurnUsage = acpPerTurnPromptUsage(
+      { inputTokens: 8_000, outputTokens: 200, totalTokens: 8_200 },
+      false,
+      "completed",
+      true,
+    );
+    expect(acpMergePerTurnContextUsage(mergedContextUsage, nextTurnUsage)).toEqual({
+      usedTokens: 12_000,
+      maxTokens: 1_048_576,
+      inputTokens: 8_000,
+      outputTokens: 200,
+    });
   });
 });

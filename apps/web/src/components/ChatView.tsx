@@ -2395,6 +2395,11 @@ export default function ChatView(props: ChatViewProps) {
     childSubagentShells,
     reopenedRemoteTaskIds: reopenedRemoteTasks,
   });
+  // The provider says whether it reports enough to attribute context; no driver names here.
+  const contextSurfaceAvailable =
+    isServerThread && conversationProviderStatus?.supportsContextInsight === true;
+  const contextRevision = `${activeContextWindow?.updatedAt ?? ""}|${activeActivityRun?.status ?? ""}|${serverVisibleTurnItems.length}`;
+  const contextUsedPercent = activeContextWindow?.usedPercentage ?? null;
   const subagentsSurfaceAvailable =
     isServerThread &&
     activeThreadId !== null &&
@@ -2850,6 +2855,8 @@ export default function ChatView(props: ChatViewProps) {
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
     addSubagentsSurfaceStable,
+    addContextSurfaceStable,
+    toggleContextSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,
@@ -2885,6 +2892,7 @@ export default function ChatView(props: ChatViewProps) {
     supportsPullRequests,
     pullRequestsSurfaceAvailable: linkedItemsSurfaceAvailable,
     subagentsSurfaceAvailable,
+    contextSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
     onDiffPanelOpen,
@@ -3938,6 +3946,7 @@ export default function ChatView(props: ChatViewProps) {
             : undefined,
       }}
       issuesSupported={serverConfig?.environment.capabilities.issues === true}
+      context={{ available: contextSurfaceAvailable, revision: contextRevision }}
       files={{
         projectId: activeProject?.id,
         projectName: activeProject?.title ?? null,
@@ -4066,6 +4075,15 @@ export default function ChatView(props: ChatViewProps) {
               parentThreadLink={headerParentThreadLink}
               onOpenThread={onOpenRelatedThreadStable}
               rightPanelOpen={inlineRightPanelOwnsTitleBar}
+              {...(contextSurfaceAvailable &&
+              activeContextWindow &&
+              activeContextWindow.usedTokens > 0
+                ? {
+                    contextUsedTokens: activeContextWindow.usedTokens,
+                    contextUsedPercent: contextUsedPercent ?? 0,
+                    onToggleContext: toggleContextSurfaceStable,
+                  }
+                : {})}
               // A pop-out is pinned to its thread, so its project is a label there.
               {...(poppedOut ? {} : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
               {...(activeDraftLogicalProjectKey
@@ -4691,6 +4709,7 @@ export default function ChatView(props: ChatViewProps) {
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
+                    onOpenContext: contextSurfaceAvailable ? toggleContextSurfaceStable : undefined,
                   }}
                   taskList={detailsTaskList}
                 />
@@ -4783,6 +4802,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddPullRequests={addPullRequestsSurfaceStable}
           onAddDevice={addDeviceSurfaceStable}
           onAddSubagents={isServerThread ? addSubagentsSurfaceStable : undefined}
+          onAddContext={isServerThread ? addContextSurfaceStable : undefined}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}
@@ -4793,6 +4813,8 @@ export default function ChatView(props: ChatViewProps) {
           deviceAvailable={activeThreadRef !== null}
           subagentsAvailable={subagentsSurfaceAvailable}
           subagentsStatus={subagentsTabStatus}
+          contextAvailable={contextSurfaceAvailable}
+          contextUsedPercent={contextUsedPercent}
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
         >

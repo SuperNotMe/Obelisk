@@ -16,6 +16,11 @@ export const loadThreadPullRequestsPanel = () =>
     default: module.ThreadPullRequestsPanel,
   }));
 
+export const loadContextInsightPanel = () =>
+  import("../context/ContextInsightPanel").then((module) => ({
+    default: module.ContextInsightPanel,
+  }));
+
 export function preloadPullRequestDetailPanel(): void {
   preloadChunk(loadPullRequestDetailPanel);
 }
@@ -38,6 +43,9 @@ export function preloadRightPanelSurface(kind: RightPanelSurface["kind"]): void 
       return;
     case "pull-requests":
       preloadThreadPullRequestsPanel();
+      return;
+    case "context":
+      preloadChunk(loadContextInsightPanel);
       return;
     default:
       return;

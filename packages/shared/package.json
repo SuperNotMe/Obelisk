@@ -759,6 +759,10 @@
     "./turnFoldReplies": {
       "types": "./src/turnFoldReplies.ts",
       "import": "./src/turnFoldReplies.ts"
+    },
+    "./contextInsight": {
+      "types": "./src/contextInsight.ts",
+      "import": "./src/contextInsight.ts"
     }
   },
   "scripts": {

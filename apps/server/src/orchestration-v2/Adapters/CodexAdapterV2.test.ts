@@ -6491,4 +6491,81 @@ describe("CodexAdapterV2 file-change approval paths", () => {
         assert.equal(seen[4]?.kind, "file-read");
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
+
+  it.effect(
+    "preserves instructionSources across thread/start and thread/resume and populates autoCompactThreshold from config/read",
+    () =>
+      Effect.gen(function* () {
+        const usage = {
+          totalTokens: 12_000,
+          inputTokens: 10_000,
+          cachedInputTokens: 6_000,
+          outputTokens: 2_000,
+          reasoningOutputTokens: 400,
+        };
+        const { harness, thread } = yield* openCodexHarness({
+          scenario: "context-insight-codex",
+          client: {
+            onRequest: (method, _params, _controller, defaultHandle) =>
+              Effect.gen(function* () {
+                const base = (yield* defaultHandle()) as Record<string, unknown>;
+                if (method === "thread/start") {
+                  return {
+                    ...base,
+                    instructionSources: ["/Users/dev/.codex/AGENTS.md", "/repo/AGENTS.md"],
+                  };
+                }
+                if (method === "thread/resume") {
+                  return {
+                    ...base,
+                    instructionSources: ["/Users/dev/.codex/AGENTS.md", "/repo/sub/AGENTS.md"],
+                  };
+                }
+                if (method === "config/read") {
+                  const baseConfig =
+                    typeof base.config === "object" && base.config !== null
+                      ? (base.config as Record<string, unknown>)
+                      : {};
+                  return {
+                    ...base,
+                    config: {
+                      ...baseConfig,
+                      model_auto_compact_token_limit: 190_000,
+                    },
+                  };
+                }
+                return base;
+              }),
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                yield* controller.emitNotification("thread/tokenUsage/updated", {
+                  threadId,
+                  turnId,
+                  tokenUsage: { total: usage, last: usage, modelContextWindow: 256_000 },
+                });
+                yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+              }),
+          },
+        });
+
+        assert.deepEqual(thread.currentProviderThread().nativeMetadata?.instructionSources, [
+          "/Users/dev/.codex/AGENTS.md",
+          "/repo/AGENTS.md",
+        ]);
+
+        yield* thread.turn("Inspect context.");
+        const reportedUsage = harness
+          .eventsOf("provider_turn.updated")
+          .find((event) => event.providerTurn.tokenUsage !== undefined)?.providerTurn.tokenUsage;
+        assert.equal(reportedUsage?.autoCompactThreshold, 190_000);
+        assert.equal(reportedUsage?.usedTokens, 12_000);
+        assert.equal(reportedUsage?.cachedInputTokens, 6_000);
+
+        const resumed = yield* thread.resume();
+        assert.deepEqual(resumed.nativeMetadata?.instructionSources, [
+          "/Users/dev/.codex/AGENTS.md",
+          "/repo/sub/AGENTS.md",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
 });

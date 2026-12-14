@@ -78,6 +78,7 @@ interface RightPanelActionsInput {
   readonly supportsPullRequests: boolean;
   readonly pullRequestsSurfaceAvailable: boolean;
   readonly subagentsSurfaceAvailable: boolean;
+  readonly contextSurfaceAvailable: boolean;
   readonly gitCwd: string | null;
   readonly activeProjectCwd: string | null;
   readonly onDiffPanelOpen: (() => void) | undefined;
@@ -118,6 +119,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     supportsPullRequests,
     pullRequestsSurfaceAvailable,
     subagentsSurfaceAvailable,
+    contextSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
     onDiffPanelOpen,
@@ -195,6 +197,23 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     useRightPanelStore.getState().open(activeThreadRef, "subagents");
   };
   const addSubagentsSurfaceStable = useStableCallback(addSubagentsSurface);
+  const addContextSurface = () => {
+    if (!activeThreadRef || !contextSurfaceAvailable) return;
+    useRightPanelStore.getState().open(activeThreadRef, "context");
+  };
+  const addContextSurfaceStable = useStableCallback(addContextSurface);
+  /** The header ring: shows the Context tab, or hides the panel when it already shows it. */
+  const toggleContextSurface = () => {
+    if (!activeThreadRef || !contextSurfaceAvailable) return;
+    const panels = useRightPanelStore.getState();
+    if (rightPanelOpen && activeRightPanelSurface?.kind === "context") {
+      panels.setMaximized(activeThreadRef, false);
+      panels.close(activeThreadRef);
+      return;
+    }
+    panels.open(activeThreadRef, "context");
+  };
+  const toggleContextSurfaceStable = useStableCallback(toggleContextSurface);
   const addDeviceSurface = () => {
     if (!activeThreadRef) return;
     if (needsDeviceSetup(readLoadedDeviceState(activeThreadRef.environmentId), serverSettings)) {
@@ -387,6 +406,8 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
     addSubagentsSurfaceStable,
+    addContextSurfaceStable,
+    toggleContextSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,

@@ -14,6 +14,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
@@ -442,6 +443,80 @@ export function acpPerTurnPromptUsage(
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+  };
+}
+
+/**
+ * Merges per-turn PromptResponse usage onto ACP's usage_update snapshot without
+ * overwriting `usedTokens` (which reflects actual window occupancy from usage_update).
+ */
+export function acpMergePerTurnContextUsage(
+  contextUsage: ThreadTokenUsageSnapshot | null,
+  turnTokenUsage: TurnTokenUsage | undefined,
+): ThreadTokenUsageSnapshot | null {
+  if (
+    contextUsage === null ||
+    turnTokenUsage === undefined ||
+    turnTokenUsage.usageStatus === "unavailable" ||
+    turnTokenUsage.inputTokens === undefined
+  ) {
+    return contextUsage;
+  }
+  const {
+    cachedInputTokens: _prevCachedInputTokens,
+    outputTokens: _prevOutputTokens,
+    reasoningOutputTokens: _prevReasoningOutputTokens,
+    ...restContextUsage
+  } = contextUsage;
+  return {
+    ...restContextUsage,
+    inputTokens: turnTokenUsage.inputTokens,
+    ...(turnTokenUsage.cachedInputTokens === undefined
+      ? {}
+      : { cachedInputTokens: turnTokenUsage.cachedInputTokens }),
+    ...(turnTokenUsage.outputTokens === undefined
+      ? {}
+      : { outputTokens: turnTokenUsage.outputTokens }),
+    ...(turnTokenUsage.reasoningTokens === undefined
+      ? {}
+      : { reasoningOutputTokens: turnTokenUsage.reasoningTokens }),
+  };
+}
+
+export function acpPerTurnTokenUsageSnapshot(
+  contextUsage: ThreadTokenUsageSnapshot | null,
+  turnTokenUsage: TurnTokenUsage | undefined,
+  updatedAt: string,
+): OrchestrationV2ProviderTurnTokenUsage | undefined {
+  // Without usage_update, PromptResponse totals may span multiple tool steps and overstate window occupancy.
+  if (contextUsage === null) {
+    return undefined;
+  }
+  const hasTurnCounts =
+    turnTokenUsage !== undefined &&
+    turnTokenUsage.usageStatus !== "unavailable" &&
+    turnTokenUsage.inputTokens !== undefined;
+  const usedTokens = contextUsage.usedTokens;
+  const maxTokens = contextUsage.maxTokens ?? null;
+  const inputTokens = hasTurnCounts ? turnTokenUsage.inputTokens : contextUsage.inputTokens;
+  const cachedInputTokens = hasTurnCounts
+    ? turnTokenUsage.cachedInputTokens
+    : contextUsage.cachedInputTokens;
+  const outputTokens = hasTurnCounts ? turnTokenUsage.outputTokens : contextUsage.outputTokens;
+  const reasoningOutputTokens = hasTurnCounts
+    ? turnTokenUsage.reasoningTokens
+    : contextUsage.reasoningOutputTokens;
+  return {
+    usedTokens,
+    maxTokens,
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(reasoningOutputTokens === undefined ? {} : { reasoningOutputTokens }),
+    ...(contextUsage.autoCompactThreshold === undefined
+      ? {}
+      : { autoCompactThreshold: contextUsage.autoCompactThreshold }),
+    updatedAt,
   };
 }
 
@@ -11148,16 +11223,43 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? undefined
               : yield* flavor.executedModel(context.nativeThreadId);
           const settledTurn = providerTurnPayload(context, settledStatus, now);
+          const mergedContextUsage =
+            flavor.reportsPerTurnPromptUsage === true
+              ? acpMergePerTurnContextUsage(context.contextUsage, settledTurn.turnTokenUsage)
+              : context.contextUsage;
+          if (mergedContextUsage !== context.contextUsage) {
+            context.contextUsage = mergedContextUsage;
+            if (mergedContextUsage !== null) {
+              yield* Ref.update(contextUsageBySessionId, (current) =>
+                new Map(current).set(context.nativeThreadId, mergedContextUsage),
+              );
+            }
+          }
+          const perTurnTokenUsage =
+            flavor.reportsPerTurnPromptUsage === true
+              ? acpPerTurnTokenUsageSnapshot(
+                  mergedContextUsage,
+                  settledTurn.turnTokenUsage,
+                  DateTime.formatIso(now),
+                )
+              : undefined;
+          const turnWithTokenUsage: OrchestrationV2ProviderTurn =
+            perTurnTokenUsage === undefined
+              ? settledTurn
+              : { ...settledTurn, tokenUsage: perTurnTokenUsage };
           const turn: OrchestrationV2ProviderTurn =
             executedModel === undefined
-              ? settledTurn
+              ? turnWithTokenUsage
               : {
-                  ...settledTurn,
+                  ...turnWithTokenUsage,
                   model: executedModel,
-                  ...(settledTurn.turnTokenUsage === undefined
+                  ...(turnWithTokenUsage.turnTokenUsage === undefined
                     ? {}
                     : {
-                        turnTokenUsage: { ...settledTurn.turnTokenUsage, models: [executedModel] },
+                        turnTokenUsage: {
+                          ...turnWithTokenUsage.turnTokenUsage,
+                          models: [executedModel],
+                        },
                       }),
                 };
           yield* emitProviderEvent({

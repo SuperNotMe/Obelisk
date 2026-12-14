@@ -3115,4 +3115,45 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
       assert.deepEqual(ops, [...expectedOps]);
     }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "backfills PromptResponse cachedInputTokens onto tokenUsage and contextUsage while keeping usage_update usedTokens",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* openAgyHarness({
+          initialNativeThreadId: SESSION_ID,
+          runtime: {
+            onPrompt: (_payload, _promptOptions, ctrl) =>
+              Effect.gen(function* () {
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                return {
+                  stopReason: "end_turn" as const,
+                  usage: {
+                    totalTokens: 28_500,
+                    inputTokens: 8_000,
+                    cachedReadTokens: 20_000,
+                    outputTokens: 500,
+                    thoughtTokens: 120,
+                  },
+                };
+              }),
+          },
+        });
+        yield* agy.thread.turn("Inspect cache metrics");
+        const completedTurn = agy.harness
+          .eventsOf("provider_turn.updated")
+          .findLast((e) => e.providerTurn.status === "completed")?.providerTurn;
+        assert.equal(completedTurn?.tokenUsage?.usedTokens, AGY_USAGE.used);
+        assert.equal(completedTurn?.tokenUsage?.maxTokens, AGY_USAGE.size);
+        assert.equal(completedTurn?.tokenUsage?.inputTokens, 28_000);
+        assert.equal(completedTurn?.tokenUsage?.cachedInputTokens, 20_000);
+        assert.equal(completedTurn?.tokenUsage?.outputTokens, 500);
+        assert.equal(completedTurn?.tokenUsage?.reasoningOutputTokens, 120);
+
+        const latestThread = agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread;
+        assert.equal(latestThread?.contextUsage?.usedTokens, AGY_USAGE.used);
+        assert.equal(latestThread?.contextUsage?.inputTokens, 28_000);
+        assert.equal(latestThread?.contextUsage?.cachedInputTokens, 20_000);
+      }).pipe(Effect.provide(layerSession)),
+  );
 });

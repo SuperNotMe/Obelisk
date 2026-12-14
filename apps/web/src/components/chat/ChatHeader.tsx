@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import { contextMenuSourceOf } from "~/contextMenuSource";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { fmtTok } from "@t3tools/client-runtime/state/context-insight";
 import {
   resolveProjectDisplayTitle,
   selectProjectGroupingSettings,
@@ -53,6 +54,8 @@ import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { ContextProgressRing } from "../context/ContextProgressRing";
+import { CTX_LINE } from "../context/contextStyles";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -68,6 +71,10 @@ interface ChatHeaderProps {
   onNewThreadInProject?: (() => void) | undefined;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  /** Set only when the provider reports context and some is used. */
+  contextUsedTokens?: number | undefined;
+  contextUsedPercent?: number | undefined;
+  onToggleContext?: (() => void) | undefined;
 }
 
 function resolveRenameCommit(input: {
@@ -93,6 +100,9 @@ export const ChatHeader = memo(function ChatHeader({
   onNewThreadInProject,
   onOpenProjectSettings,
   onFindInThread,
+  contextUsedTokens,
+  contextUsedPercent,
+  onToggleContext,
 }: ChatHeaderProps) {
   const gt = useGT();
   const projects = useProjects();
@@ -449,6 +459,30 @@ export const ChatHeader = memo(function ChatHeader({
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {onToggleContext !== undefined && contextUsedTokens !== undefined ? (
+        <SharedTooltipTrigger
+          label={gt`Context: ${{ used: Math.round(contextUsedPercent ?? 0) }}% used`}
+          render={
+            <button
+              type="button"
+              data-context-insight
+              aria-label={gt`Context: ${{ used: Math.round(contextUsedPercent ?? 0) }}% used`}
+              onClick={onToggleContext}
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-2 rounded-md px-1.5 transition-colors hover:bg-(--ctx-surface-hover) active:bg-(--ctx-surface-press) focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            />
+          }
+        >
+          <ContextProgressRing percent={contextUsedPercent ?? 0} variant="header" />
+          <span
+            className={cn(
+              CTX_LINE,
+              "leading-5 tabular-nums text-(--ctx-text-muted) dark:text-(--ctx-text-faint)",
+            )}
+          >
+            {fmtTok(contextUsedTokens)}
+          </span>
+        </SharedTooltipTrigger>
+      ) : null}
     </div>
   );
 });

@@ -514,6 +514,7 @@ export interface FakeClaudeQueryOptions {
       "mcpServerStatus" | "readMcpResource" | "callMcpTool" | "listPermissionRules"
     >
   >;
+  readonly autoCompactThreshold?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["autoCompactThreshold"];
   readonly subagentLaunchToolUseId?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["subagentLaunchToolUseId"];
   readonly subagentModel?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["subagentModel"];
   readonly onInterrupt?: (
@@ -938,6 +939,9 @@ export const makeFakeClaudeQueryRunner = Effect.fn("ClaudeQueryFake.make")(funct
         callMcpTool:
           options.mcp?.callMcpTool ?? (() => Effect.die("ClaudeQueryFake: unexpected callMcpTool")),
         listPermissionRules: options.mcp?.listPermissionRules ?? Effect.succeed([]),
+        ...(options.autoCompactThreshold === undefined
+          ? {}
+          : { autoCompactThreshold: options.autoCompactThreshold }),
         interrupt: Effect.suspend(() => {
           interruptCount += 1;
           return options.onInterrupt?.(controller, processIndex) ?? Effect.void;

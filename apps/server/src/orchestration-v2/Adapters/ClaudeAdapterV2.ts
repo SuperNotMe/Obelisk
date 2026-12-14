@@ -133,7 +133,9 @@ import {
   type OrchestrationV2ProviderRetry,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2UserInputQuestion,
   type OrchestrationV2Subagent,
@@ -320,6 +322,98 @@ const CLAUDE_BACKGROUND_COMPACTION_TIMEOUT = "20 minutes";
 // Claude Code's isEnvTruthy.
 function isClaudeEnvTruthy(value: string | undefined): boolean {
   return value !== undefined && ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+}
+
+type ClaudeSetupSummary = NonNullable<OrchestrationV2ProviderThreadNativeMetadata["setupSummary"]>;
+
+const CLAUDE_SETUP_SUMMARY_MAX_NAMES = 128;
+const CLAUDE_SETUP_SUMMARY_MAX_MCP_SERVERS = 64;
+
+function normalizeClaudeInitStringList(value: unknown): ReadonlyArray<string> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const result: Array<string> = [];
+  for (const entry of value) {
+    if (result.length >= CLAUDE_SETUP_SUMMARY_MAX_NAMES) break;
+    const raw =
+      typeof entry === "string"
+        ? entry
+        : typeof entry === "object" &&
+            entry !== null &&
+            "name" in entry &&
+            typeof entry.name === "string"
+          ? entry.name
+          : undefined;
+    const trimmed = raw?.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+function extractClaudeInitSetupSummary(
+  message: Extract<SDKMessage, { type: "system"; subtype: "init" }>,
+): ClaudeSetupSummary | undefined {
+  const tools = normalizeClaudeInitStringList(message.tools);
+  const skills = normalizeClaudeInitStringList(message.skills);
+  const slashCommands = normalizeClaudeInitStringList(message.slash_commands);
+  const agents = normalizeClaudeInitStringList(message.agents);
+  const plugins = normalizeClaudeInitStringList(message.plugins);
+  const mcpServers = Array.isArray(message.mcp_servers)
+    ? message.mcp_servers
+        .flatMap((server) => {
+          const name = typeof server.name === "string" ? server.name.trim() : "";
+          if (name.length === 0) return [];
+          const status = typeof server.status === "string" ? server.status.trim() : "";
+          return [{ name, ...(status.length > 0 ? { status } : {}) }];
+        })
+        .slice(0, CLAUDE_SETUP_SUMMARY_MAX_MCP_SERVERS)
+    : [];
+  if (
+    tools === undefined &&
+    mcpServers.length === 0 &&
+    skills === undefined &&
+    slashCommands === undefined &&
+    agents === undefined &&
+    plugins === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(tools === undefined ? {} : { tools }),
+    ...(mcpServers.length === 0 ? {} : { mcpServers }),
+    ...(skills === undefined ? {} : { skills }),
+    ...(slashCommands === undefined ? {} : { slashCommands }),
+    ...(agents === undefined ? {} : { agents }),
+    ...(plugins === undefined ? {} : { plugins }),
+  };
+}
+
+function claudeSetupSummaryEqual(
+  left: ClaudeSetupSummary | undefined,
+  right: ClaudeSetupSummary,
+): boolean {
+  if (left === undefined) return false;
+  const sameStrings = (
+    a: ReadonlyArray<string> | undefined,
+    b: ReadonlyArray<string> | undefined,
+  ) =>
+    (a?.length ?? 0) === (b?.length ?? 0) &&
+    (a ?? []).every((value, index) => value === (b ?? [])[index]);
+  const aMcp = left.mcpServers ?? [];
+  const bMcp = right.mcpServers ?? [];
+  return (
+    sameStrings(left.tools, right.tools) &&
+    sameStrings(left.skills, right.skills) &&
+    sameStrings(left.slashCommands, right.slashCommands) &&
+    sameStrings(left.agents, right.agents) &&
+    sameStrings(left.plugins, right.plugins) &&
+    aMcp.length === bMcp.length &&
+    aMcp.every(
+      (server, index) => server.name === bMcp[index]?.name && server.status === bMcp[index]?.status,
+    )
+  );
 }
 
 function claudeAutoCompactThreshold(autoCompactWindow: string, maxTokens: number | null) {
@@ -6138,6 +6232,7 @@ interface ActiveClaudeTurnContext {
     usage: ClaudeMessageUsage | null;
   } | null;
   compactionTokens: number | undefined;
+  lastEmittedTokenUsage?: OrchestrationV2ProviderTurnTokenUsage | undefined;
   readonly toolCalls: Map<string, ActiveClaudeToolCall>;
   // A successful status can precede the boundary that supplies its token counts.
   compaction: Extract<OrchestrationV2TurnItem, { type: "compaction" }> | null;
@@ -7282,8 +7377,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         // The title T3 last applied to each native session, so a turn renames it only when the
         // thread title changed. A native `/rename` T3 never applied survives later turns.
         const appliedSessionTitles = new Map<string, string>();
+        const setupSummariesByNativeThread = new Map<string, ClaudeSetupSummary>();
         // Claude's compaction point for sessions with no window configured, read from the live
-        // session once per turn. Only background compaction uses it: token usage leaves it out.
+        // session once per turn and exposed on tokenUsage / contextUsage.
         const autoCompactThresholds = new Map<string, number>();
         const autoCompactThresholdReads = new WeakSet<ActiveClaudeTurnContext>();
         const goalCheckedTurns = new Set<string>();
@@ -7655,6 +7751,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           moveMapKey(heldTurnNotificationsByNativeThread, fromId, toId);
           moveMapKey(goalsByNativeThread, fromId, toId);
           moveMapKey(appliedSessionTitles, fromId, toId);
+          moveMapKey(setupSummariesByNativeThread, fromId, toId);
+          moveMapKey(autoCompactThresholds, fromId, toId);
           moveMapKey(settledTurnByNativeThread, fromId, toId);
           moveMapKey(scheduledWakeupsByNativeThread, fromId, toId);
           moveMapKey(modelLedgers, fromId, toId);
@@ -7736,11 +7834,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const hasAppliedTitle = appliedSessionTitles.has(nativeThreadId);
           const recordedTitle = providerThread.nativeMetadata?.title;
           const delivered = deliveredAppContext.get(nativeThreadId);
+          const setupSummary = setupSummariesByNativeThread.get(nativeThreadId);
           if (
             budget === undefined &&
             !hasAppliedTitle &&
             recordedTitle === undefined &&
-            delivered === undefined
+            delivered === undefined &&
+            setupSummary === undefined
           ) {
             return providerThread;
           }
@@ -7761,6 +7861,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       pagesUsed: budget.committed.pages,
                     },
                   }),
+              ...(setupSummary === undefined ? {} : { setupSummary }),
               // A cleared title makes the next turn after a restart retry a rename that failed.
               ...(hasAppliedTitle
                 ? { title: normalizeClaudeSessionTitle(appliedSessionTitles.get(nativeThreadId)) }
@@ -7859,7 +7960,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // arrives after generation, so it leaves the cache expiry unknown.
           if (requestStarted && context.streamUsage !== null) context.streamUsage.requestedAt = now;
           const maxTokens = claudeContextWindow(context.input.modelSelection);
-          const tokenUsage =
+          const baseTokenUsage =
             typeof usage === "number"
               ? {
                   usedTokens: usage,
@@ -7874,17 +7975,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   context.autoCompactWindow,
                   context.streamUsage?.requestedAt,
                 );
-          if ("inputTokens" in tokenUsage) {
-            if (tokenUsage.inputTokens <= 0) return;
+          if ("inputTokens" in baseTokenUsage) {
+            if (baseTokenUsage.inputTokens <= 0) return;
             context.compactionTokens = undefined;
           }
+          const hasStaticThreshold = "autoCompactThreshold" in baseTokenUsage;
+          const cachedThreshold = hasStaticThreshold
+            ? undefined
+            : autoCompactThresholds.get(context.nativeThreadId);
+          const tokenUsage: OrchestrationV2ProviderTurnTokenUsage =
+            cachedThreshold !== undefined && cachedThreshold > 0
+              ? { ...baseTokenUsage, autoCompactThreshold: cachedThreshold }
+              : baseTokenUsage;
+          context.lastEmittedTokenUsage = tokenUsage;
           // Marked before any await, so concurrent usage updates start one read.
-          if (!("autoCompactThreshold" in tokenUsage) && !autoCompactThresholdReads.has(context)) {
+          if (!hasStaticThreshold && !autoCompactThresholdReads.has(context)) {
             autoCompactThresholdReads.add(context);
             const live = yield* Ref.get(queryContext);
             const nativeThreadId = context.nativeThreadId;
             if (
-              !(yield* backgroundCompactionEnabled) ||
               live?.nativeThreadId !== nativeThreadId ||
               live.query.autoCompactThreshold === undefined
             ) {
@@ -7903,8 +8012,91 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ) {
                       return yield* Effect.fail("stale");
                     }
-                    if (threshold === undefined) autoCompactThresholds.delete(nativeThreadId);
-                    else autoCompactThresholds.set(nativeThreadId, threshold);
+                    const resolvedNativeThreadId = resolveAdoptedNativeThreadId(nativeThreadId);
+                    const previous = autoCompactThresholds.get(resolvedNativeThreadId);
+                    if (threshold === undefined) {
+                      autoCompactThresholds.delete(resolvedNativeThreadId);
+                    } else {
+                      autoCompactThresholds.set(resolvedNativeThreadId, threshold);
+                    }
+                    if (
+                      threshold !== undefined &&
+                      threshold > 0 &&
+                      threshold !== previous &&
+                      context.lastEmittedTokenUsage !== undefined &&
+                      context.lastEmittedTokenUsage.autoCompactThreshold !== threshold
+                    ) {
+                      const updatedTokenUsage: OrchestrationV2ProviderTurnTokenUsage = {
+                        ...context.lastEmittedTokenUsage,
+                        autoCompactThreshold: threshold,
+                      };
+                      context.lastEmittedTokenUsage = updatedTokenUsage;
+                      const currentActiveTurn = yield* Ref.get(activeTurn);
+                      if (currentActiveTurn === context) {
+                        yield* emitProviderEvent({
+                          type: "provider_turn.updated",
+                          driver: CLAUDE_PROVIDER,
+                          threadId: context.input.threadId,
+                          providerTurn: {
+                            id: context.providerTurnId,
+                            providerThreadId: context.input.providerThread.id,
+                            nodeId: context.input.rootNodeId,
+                            runAttemptId: context.input.attemptId,
+                            nativeTurnRef: {
+                              driver: CLAUDE_PROVIDER,
+                              nativeId: context.nativeTurnId,
+                              strength: "strong",
+                            },
+                            ordinal: context.providerTurnOrdinal,
+                            status: "running",
+                            startedAt: context.startedAt,
+                            completedAt: null,
+                            tokenUsage: updatedTokenUsage,
+                            ...(context.executedModel === undefined
+                              ? {}
+                              : { model: context.executedModel }),
+                          },
+                        });
+                      } else if (currentActiveTurn === null) {
+                        const providerThread = (yield* Ref.get(
+                          lastProviderThreadByNativeThread,
+                        )).get(resolvedNativeThreadId);
+                        if (providerThread !== undefined) {
+                          const baseContextUsage = providerThread.contextUsage ?? {
+                            usedTokens: updatedTokenUsage.usedTokens,
+                            ...(updatedTokenUsage.maxTokens == null
+                              ? {}
+                              : { maxTokens: updatedTokenUsage.maxTokens }),
+                            ...(updatedTokenUsage.inputTokens === undefined
+                              ? {}
+                              : { inputTokens: updatedTokenUsage.inputTokens }),
+                            ...(updatedTokenUsage.cachedInputTokens === undefined
+                              ? {}
+                              : { cachedInputTokens: updatedTokenUsage.cachedInputTokens }),
+                            ...(updatedTokenUsage.outputTokens === undefined
+                              ? {}
+                              : { outputTokens: updatedTokenUsage.outputTokens }),
+                            ...(updatedTokenUsage.reasoningOutputTokens === undefined
+                              ? {}
+                              : { reasoningOutputTokens: updatedTokenUsage.reasoningOutputTokens }),
+                          };
+                          const updatedProviderThread: OrchestrationV2ProviderThread = {
+                            ...providerThread,
+                            contextUsage: {
+                              ...baseContextUsage,
+                              autoCompactThreshold: threshold,
+                            },
+                            updatedAt: yield* DateTime.now,
+                          };
+                          yield* rememberProviderThread(updatedProviderThread);
+                          yield* emitProviderEvent({
+                            type: "provider_thread.updated",
+                            driver: CLAUDE_PROVIDER,
+                            providerThread: updatedProviderThread,
+                          });
+                        }
+                      }
+                    }
                   }),
                 ),
                 // Tried again on the turn's next usage.
@@ -15796,6 +15988,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     }
                   }
                   if (message.type === "system" && message.subtype === "init") {
+                    const setupSummary = extractClaudeInitSetupSummary(message);
+                    if (setupSummary !== undefined) {
+                      const previousSetup = setupSummariesByNativeThread.get(
+                        context.nativeThreadId,
+                      );
+                      setupSummariesByNativeThread.set(context.nativeThreadId, setupSummary);
+                      if (
+                        !context.stopping &&
+                        !claudeSetupSummaryEqual(previousSetup, setupSummary)
+                      ) {
+                        yield* persistAttachmentBudget(context.nativeThreadId);
+                      }
+                    }
                     for (const server of message.mcp_servers ?? []) {
                       if (server.status === "connected") {
                         yield* mcpSessions.reportStartup(
@@ -15985,6 +16190,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const recordedTitle = turnInput.providerThread.nativeMetadata?.title;
               if (recordedTitle !== undefined && recordedTitle !== null) {
                 appliedSessionTitles.set(nativeThreadId, recordedTitle);
+              }
+            }
+            if (!setupSummariesByNativeThread.has(nativeThreadId)) {
+              const recordedSetup = turnInput.providerThread.nativeMetadata?.setupSummary;
+              if (recordedSetup !== undefined) {
+                setupSummariesByNativeThread.set(nativeThreadId, recordedSetup);
               }
             }
             // Plain prompts can launch Claude while skill discovery runs; promotion still needs the

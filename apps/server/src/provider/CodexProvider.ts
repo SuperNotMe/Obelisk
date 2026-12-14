@@ -152,6 +152,7 @@ const CODEX_PRESENTATION = {
   displayName: "Codex",
   showInteractionModeToggle: true,
   reportsContextWindow: true,
+  supportsContextInsight: true,
 } as const;
 
 export interface CodexAppServerProviderSnapshot {
