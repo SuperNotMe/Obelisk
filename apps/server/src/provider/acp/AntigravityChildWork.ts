@@ -193,7 +193,8 @@ interface InvokeRecord {
   }>;
 }
 
-const NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/;
+export const ANTIGRAVITY_NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/;
+const NATIVE_ID = ANTIGRAVITY_NATIVE_ID;
 
 /** Undefined for steps this reader cannot decode, so they never count as proof. */
 const safely =
@@ -375,7 +376,7 @@ const complete = (record: InvokeRecord) =>
     ? record
     : undefined;
 
-const TranscriptLine = Schema.Struct({
+const AntigravityTranscriptLine = Schema.Struct({
   step_index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   source: Schema.optional(Schema.String),
   type: Schema.String,
@@ -385,12 +386,20 @@ const TranscriptLine = Schema.Struct({
   content: Schema.optional(Schema.String),
   error: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
+  input_tokens: Schema.optional(Schema.Number),
+  cache_read_tokens: Schema.optional(Schema.Number),
+  output_tokens: Schema.optional(Schema.Number),
+  exit_code: Schema.optional(Schema.Int),
   tool_calls: Schema.optional(
     Schema.Array(Schema.Struct({ name: Schema.String, args: Schema.optional(Schema.Unknown) })),
   ),
 });
-type TranscriptStep = typeof TranscriptLine.Type;
-const decodeTranscriptLine = Schema.decodeUnknownOption(Schema.fromJsonString(TranscriptLine));
+export type AntigravityTranscriptStep = typeof AntigravityTranscriptLine.Type;
+type TranscriptStep = AntigravityTranscriptStep;
+export const decodeAntigravityTranscriptLine = Schema.decodeUnknownOption(
+  Schema.fromJsonString(AntigravityTranscriptLine),
+);
+const decodeTranscriptLine = decodeAntigravityTranscriptLine;
 
 const REASONING_TEXT_CAP = 16_000;
 const ASSISTANT_TEXT_CAP = 32_000;
@@ -487,7 +496,7 @@ function extractDeliveredSystemMessage(content: string | undefined): string | un
 }
 
 /** Strips Antigravity's repeated `Created At:` / `Completed At:` header lines from `GENERIC` outputs. */
-function cleanToolResultContent(content: string | undefined): string | undefined {
+export function cleanAntigravityToolResultContent(content: string | undefined): string | undefined {
   if (content === undefined) return undefined;
   const lines = content.split(/\r?\n/u);
   let index = 0;
@@ -497,6 +506,7 @@ function cleanToolResultContent(content: string | undefined): string | undefined
   const cleaned = lines.slice(index).join("\n").trim();
   return cleaned.length > 0 ? cleaned : undefined;
 }
+const cleanToolResultContent = cleanAntigravityToolResultContent;
 
 function transcriptStepToolStatus(
   resultStep: TranscriptStep | undefined,
@@ -1744,7 +1754,7 @@ async function hasUnreadWakingInboxMessage(
 async function readLastTranscriptLine(
   profileRoot: string,
   sessionId: string,
-): Promise<typeof TranscriptLine.Type | undefined> {
+): Promise<TranscriptStep | undefined> {
   const transcript = await antigravityManagedPath(
     profileRoot,
     ["antigravity-acp", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"],
@@ -1859,6 +1869,129 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
           if (step.type === "USER_INPUT") return undefined;
           const model = step.type === "PLANNER_RESPONSE" ? step.model?.trim() : undefined;
           if (model) return model;
+        }
+        return undefined;
+      } finally {
+        await handle.close();
+      }
+    };
+    return yield* Effect.tryPromise({
+      try: read,
+      catch: (cause) => new AntigravityChildWorkReadError({ cause }),
+    }).pipe(Effect.orElseSucceed(() => undefined));
+  },
+);
+
+interface AntigravityNativeCompaction {
+  readonly compactionId: string;
+  readonly summary?: string | undefined;
+  readonly beforeTokenCount?: number | undefined;
+  readonly afterTokenCount?: number | undefined;
+  readonly completedAt?: DateTime.Utc | undefined;
+}
+
+const INCOMPLETE_CHECKPOINT_STATUSES = new Set([
+  "ERROR",
+  "FAILED",
+  "CANCELED",
+  "CANCELLED",
+  "RUNNING",
+  "PENDING",
+  "IN_PROGRESS",
+]);
+
+function positiveTokenSum(
+  first: number | undefined,
+  second: number | undefined,
+): number | undefined {
+  if (first === undefined && second === undefined) return undefined;
+  const sum =
+    (typeof first === "number" && Number.isFinite(first) ? Math.max(0, Math.round(first)) : 0) +
+    (typeof second === "number" && Number.isFinite(second) ? Math.max(0, Math.round(second)) : 0);
+  return sum > 0 ? sum : undefined;
+}
+
+/**
+ * Finds the latest completed `CHECKPOINT` recorded in the session's `transcript.jsonl` tail at or
+ * after `since`. agy auto-compacts silently without sending ACP `compaction_update`.
+ */
+export const readAntigravityLatestCompaction = Effect.fn("readAntigravityLatestCompaction")(
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly sessionId: string;
+    readonly since: DateTime.Utc;
+  }): Effect.fn.Return<AntigravityNativeCompaction | undefined> {
+    if (!NATIVE_ID.test(input.sessionId)) return undefined;
+    // Transcript `created_at` has whole-second precision; floor `since` to the same second.
+    const sinceSecond = Math.floor(DateTime.toEpochMillis(input.since) / 1000) * 1000;
+    const read = async (): Promise<AntigravityNativeCompaction | undefined> => {
+      const profileRoot = await antigravityProfileRoot(input.profileDirectory);
+      if (profileRoot === undefined) return undefined;
+      const transcript = await antigravityManagedPath(
+        profileRoot,
+        [
+          "antigravity-acp",
+          "brain",
+          input.sessionId,
+          ".system_generated",
+          "logs",
+          "transcript.jsonl",
+        ],
+        "file",
+      );
+      if (transcript === undefined) return undefined;
+      const handle = await NodeFSP.open(
+        transcript.path,
+        NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+      );
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size === 0) return undefined;
+        const start = Math.max(0, stat.size - TRANSCRIPT_BYTE_CAP);
+        const buffer = Buffer.alloc(stat.size - start);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+        const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
+        let nextPlannerPromptTokens: number | undefined;
+        let sawUserInputAfter = false;
+        for (let index = lines.length - 1; index >= 0; index -= 1) {
+          const step = Option.getOrUndefined(decodeTranscriptLine(lines[index]!));
+          if (step === undefined) continue;
+          if (step.type === "PLANNER_RESPONSE") {
+            const promptTokens = positiveTokenSum(step.input_tokens, step.cache_read_tokens);
+            if (promptTokens !== undefined) {
+              nextPlannerPromptTokens = promptTokens;
+            }
+            continue;
+          }
+          if (step.type === "USER_INPUT") {
+            sawUserInputAfter = true;
+            continue;
+          }
+          if (step.type !== "CHECKPOINT") continue;
+          const normalizedStatus = step.status?.trim().toUpperCase();
+          if (
+            normalizedStatus !== undefined &&
+            INCOMPLETE_CHECKPOINT_STATUSES.has(normalizedStatus)
+          ) {
+            continue;
+          }
+          const completedAt = parseTranscriptTimestamp(step.created_at);
+          if (completedAt !== undefined) {
+            if (DateTime.toEpochMillis(completedAt) < sinceSecond) return undefined;
+          } else if (sawUserInputAfter) {
+            return undefined;
+          }
+          const summaryText = step.content?.trim();
+          const beforeTokenCount = positiveTokenSum(step.input_tokens, step.cache_read_tokens);
+          const afterTokenCount =
+            nextPlannerPromptTokens ?? positiveTokenSum(step.output_tokens, undefined);
+          return {
+            compactionId: String(step.step_index),
+            ...(summaryText ? { summary: capText(summaryText, STEP_TEXT_CAP) } : {}),
+            ...(beforeTokenCount !== undefined ? { beforeTokenCount } : {}),
+            ...(afterTokenCount !== undefined ? { afterTokenCount } : {}),
+            ...(completedAt !== undefined ? { completedAt } : {}),
+          };
         }
         return undefined;
       } finally {

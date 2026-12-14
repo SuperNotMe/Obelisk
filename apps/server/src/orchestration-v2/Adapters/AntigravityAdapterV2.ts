@@ -38,6 +38,7 @@ import {
   readAntigravityChildrenAtWork,
   readAntigravityDetachedChildrenAtWork,
   readAntigravityExecutedModel,
+  readAntigravityLatestCompaction,
   readAntigravityPendingReply,
   readAntigravityPromptBackgroundActivity,
   readAntigravitySubagentTranscript,
@@ -435,6 +436,12 @@ export function makeAntigravityAcpAdapterFlavor(
             }),
           executedModel: (sessionId: string) =>
             readAntigravityExecutedModel({ profileDirectory, sessionId }),
+          nativeCompaction: (sessionId: string, turnStartedAt) =>
+            readAntigravityLatestCompaction({
+              profileDirectory,
+              sessionId,
+              since: turnStartedAt,
+            }),
         }),
   };
 }

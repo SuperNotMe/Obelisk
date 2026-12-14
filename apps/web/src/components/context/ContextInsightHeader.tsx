@@ -55,10 +55,33 @@ export function ContextInsightHeader(props: {
         ? fmtTok(view.measured)
         : `${fmtTok(view.measured)} / ${fmtTok(view.limit)}`
       : null;
-  const heroHelp =
+  const fidelityBadge =
+    snapshot.fidelity === "measured"
+      ? gt({ context: "short label, token counts were measured from provider logs" })`Measured`
+      : snapshot.fidelity === "reconstructed"
+        ? gt({ context: "short label, token counts were estimated from recorded history" })`Est.`
+        : null;
+  const fidelityHelp =
+    snapshot.fidelity === "measured"
+      ? gt`Measured from provider transcript`
+      : snapshot.fidelity === "reconstructed"
+        ? gt`Estimated from recorded history`
+        : snapshot.fidelity === "usage_only"
+          ? gt`Usage totals only`
+          : null;
+  const heroCount =
     view.limit !== null
       ? gt`${{ used: view.measured.toLocaleString(locale) }} / ${{ limit: view.limit.toLocaleString(locale) }} tokens`
       : gt`${{ used: view.measured.toLocaleString(locale) }} tokens`;
+  const heroHelp =
+    fidelityHelp !== null ? (
+      <span className="flex flex-col gap-0.5">
+        <span className="text-foreground">{heroCount}</span>
+        <span className="text-muted-foreground">{fidelityHelp}</span>
+      </span>
+    ) : (
+      heroCount
+    );
   const overLimit = view.overLimit ? (
     <span className={cn(CTX_MICRO, "shrink-0 whitespace-nowrap text-error-foreground")}>
       {gt`Over limit`}
@@ -139,6 +162,16 @@ export function ContextInsightHeader(props: {
                   )}
                 >
                   {tokLabel}
+                </span>
+              </>
+            ) : null}
+            {fidelityBadge !== null ? (
+              <>
+                <InlineDot />
+                <span
+                  className={cn(CTX_MICRO, "shrink-0 whitespace-nowrap text-(--ctx-text-faint)")}
+                >
+                  {fidelityBadge}
                 </span>
               </>
             ) : null}

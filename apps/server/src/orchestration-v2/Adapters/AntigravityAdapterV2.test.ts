@@ -709,6 +709,69 @@ describe("AntigravityAdapterV2 compaction", () => {
         );
       }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "emits a compaction turn item once when native transcript records a CHECKPOINT during a turn",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-checkpoint-");
+        let turnNumber = 0;
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: {
+            onPrompt: Effect.fn("checkpoint.onPrompt")(function* () {
+              turnNumber += 1;
+              if (turnNumber === 1) {
+                const nowIso = DateTime.formatIso(yield* DateTime.now);
+                yield* profile.writeTranscript(SESSION_ID, [
+                  {
+                    step_index: 10,
+                    type: "CHECKPOINT",
+                    status: "DONE",
+                    created_at: nowIso,
+                    input_tokens: 10_000,
+                    cache_read_tokens: 90_000,
+                    output_tokens: 3_000,
+                    content: "# Resuming from a compaction\nSummary body.",
+                  },
+                  {
+                    step_index: 11,
+                    type: "PLANNER_RESPONSE",
+                    status: "DONE",
+                    created_at: nowIso,
+                    input_tokens: 24_000,
+                    cache_read_tokens: 0,
+                    output_tokens: 200,
+                    content: "Continued after compaction.",
+                  },
+                ]);
+              }
+              return END_TURN;
+            }),
+          },
+        });
+
+        const firstTurn = (yield* agy.thread.turn("Do work that triggers auto-compaction.")).turn;
+        const firstCompactions = agy.harness
+          .turnItems(firstTurn)
+          .filter(
+            (item): item is Extract<typeof item, { type: "compaction" }> =>
+              item.type === "compaction",
+          );
+        assert.lengthOf(firstCompactions, 1);
+        assert.equal(firstCompactions[0]?.status, "completed");
+        assert.equal(firstCompactions[0]?.beforeTokenCount, 100_000);
+        assert.equal(firstCompactions[0]?.afterTokenCount, 24_000);
+        assert.equal(firstCompactions[0]?.summary, "# Resuming from a compaction\nSummary body.");
+
+        // A later turn without a new CHECKPOINT must not re-emit the same compaction item.
+        const secondTurn = (yield* agy.thread.turn("Follow-up after compaction.")).turn;
+        const secondCompactions = agy.harness
+          .turnItems(secondTurn)
+          .filter((item) => item.type === "compaction");
+        assert.lengthOf(secondCompactions, 0);
+      }).pipe(Effect.provide(layerSession)),
+  );
 });
 
 describe("AntigravityAdapterV2 profile MCP wait", () => {

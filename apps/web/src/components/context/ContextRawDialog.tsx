@@ -113,7 +113,14 @@ function RawContextBody(props: {
         >
           {gt`Raw context`}
         </DialogPrimitive.Title>
-        {snapshot.fidelity === "reconstructed" ? (
+        {snapshot.fidelity === "measured" ? (
+          <SharedTooltipTrigger
+            label={gt`Attributed from the provider's native transcript and measured token usage.`}
+            render={<Badge variant="outline" size="sm" />}
+          >
+            {gt({ context: "badge, token counts were measured from provider logs" })`Measured`}
+          </SharedTooltipTrigger>
+        ) : snapshot.fidelity === "reconstructed" ? (
           <SharedTooltipTrigger
             label={gt`Rebuilt from the thread's recorded history, not captured from the request.`}
             render={<Badge variant="outline" size="sm" />}
@@ -225,6 +232,7 @@ function RawContextBody(props: {
                 }
                 onSelect={setSelectedPartId}
                 showOffset={totalTokens > 0}
+                measured={snapshot.fidelity === "measured"}
               />
             )}
           </div>
@@ -383,6 +391,7 @@ function PartReader(props: {
   readonly next: ContextInsightRawIndexItem | null;
   readonly onSelect: (partId: string) => void;
   readonly showOffset: boolean;
+  readonly measured: boolean;
 }) {
   const { item } = props;
   const gt = useGT();
@@ -410,14 +419,18 @@ function PartReader(props: {
   const Icon = CONTEXT_CATEGORY_META[item.cat].icon;
   const subtitle = `${item.wire} · ${
     item.estTokens > 0
-      ? gt`~${{ tokens: item.estTokens.toLocaleString(locale) }} tok`
+      ? props.measured
+        ? gt`${{ tokens: item.estTokens.toLocaleString(locale) }} tok`
+        : gt`~${{ tokens: item.estTokens.toLocaleString(locale) }} tok`
       : gt`request-time`
   }`;
   const chars = payload?.chars ?? item.chars;
   const subtitleHelp = [
     chars > 0 ? gt`${{ chars: chars.toLocaleString(locale) }} chars` : null,
     props.showOffset
-      ? gt`offset ~${{ tokens: item.offsetTokens.toLocaleString(locale) }} tok`
+      ? props.measured
+        ? gt`offset ${{ tokens: item.offsetTokens.toLocaleString(locale) }} tok`
+        : gt`offset ~${{ tokens: item.offsetTokens.toLocaleString(locale) }} tok`
       : null,
     payload?.meta ?? item.meta ?? null,
   ]

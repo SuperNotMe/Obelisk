@@ -902,6 +902,23 @@ export interface AcpAdapterV2Flavor {
   readonly hasPendingReply?: (sessionId: string) => Effect.Effect<boolean>;
   /** The model the agent ran the session's latest reply on, when ACP does not report it. */
   readonly executedModel?: (sessionId: string) => Effect.Effect<string | undefined>;
+  /**
+   * Native compaction recorded outside ACP during this turn (e.g. a silent auto-compaction
+   * checkpoint in the agent's transcript). Checked on turn settlement when ACP reported none.
+   */
+  readonly nativeCompaction?: (
+    sessionId: string,
+    turnStartedAt: DateTime.Utc,
+  ) => Effect.Effect<
+    | {
+        readonly compactionId: string;
+        readonly summary?: string | undefined;
+        readonly beforeTokenCount?: number | undefined;
+        readonly afterTokenCount?: number | undefined;
+        readonly completedAt?: DateTime.Utc | undefined;
+      }
+    | undefined
+  >;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
   /** Interrupt the local prompt fiber before `session/cancel` (Grok wedged prompts). */
   readonly interruptPromptOnCancel?: boolean;
@@ -3252,6 +3269,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
         // ACP may patch a completed compaction again; each compaction id marks its session once.
         const completedCompactionIds = yield* Ref.make(new Set<string>());
+        const emittedNativeCompactionIds = yield* Ref.make(new Set<string>());
         // The next prompt in a compacted session resends T3's instructions and runtime notes.
         // Only root sessions get prompts, so a marker on a child session is never read.
         const markSessionCompacted = Effect.fn("AcpAdapterV2.markSessionCompacted")(function* (
@@ -11181,12 +11199,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* markSessionCompacted(context.nativeThreadId);
           }
           const now = yield* DateTime.now;
+          const hasProtocolCompaction = context.tools
+            .keys()
+            .some((id) => id.startsWith("acp-compaction:"));
+          let emittedSlashCompaction = false;
           if (
             compactsContext &&
             isCompactionMessage(context.input.message) &&
             settledStatus === "completed" &&
-            !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
+            !hasProtocolCompaction
           ) {
+            emittedSlashCompaction = true;
             context.contextUsage = null;
             yield* Ref.update(contextUsageBySessionId, (current) => {
               const updated = new Map(current);
@@ -11216,6 +11239,62 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 updatedAt: now,
               },
             });
+          }
+          if (
+            !hasProtocolCompaction &&
+            !emittedSlashCompaction &&
+            settledStatus !== "failed" &&
+            flavor.nativeCompaction !== undefined
+          ) {
+            const nativeCompaction = yield* flavor.nativeCompaction(
+              context.nativeThreadId,
+              context.startedAt,
+            );
+            if (nativeCompaction !== undefined) {
+              const dedupeKey = `${context.nativeThreadId}\u0000${nativeCompaction.compactionId}`;
+              const alreadyEmitted = yield* Ref.modify(
+                emittedNativeCompactionIds,
+                (current): [boolean, Set<string>] =>
+                  current.has(dedupeKey)
+                    ? [true, current]
+                    : [false, new Set(current).add(dedupeKey)],
+              );
+              if (!alreadyEmitted) {
+                yield* markSessionCompacted(context.nativeThreadId, nativeCompaction.compactionId);
+                const nativeItemId = `native-compaction:${nativeCompaction.compactionId}`;
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver,
+                  turnItem: {
+                    id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+                    threadId: context.input.threadId,
+                    runId: context.input.runId,
+                    nodeId: context.input.rootNodeId,
+                    providerThreadId: context.input.providerThread.id,
+                    providerTurnId: context.providerTurnId,
+                    nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+                    parentItemId: null,
+                    ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+                    type: "compaction",
+                    driver,
+                    status: "completed",
+                    title: "Context compacted",
+                    ...(nativeCompaction.summary === undefined
+                      ? {}
+                      : { summary: nativeCompaction.summary }),
+                    ...(nativeCompaction.beforeTokenCount === undefined
+                      ? {}
+                      : { beforeTokenCount: nativeCompaction.beforeTokenCount }),
+                    ...(nativeCompaction.afterTokenCount === undefined
+                      ? {}
+                      : { afterTokenCount: nativeCompaction.afterTokenCount }),
+                    startedAt: nativeCompaction.completedAt ?? context.startedAt,
+                    completedAt: nativeCompaction.completedAt ?? now,
+                    updatedAt: now,
+                  },
+                });
+              }
+            }
           }
           yield* reportAgentModeChanges(context.input.threadId);
           const executedModel =

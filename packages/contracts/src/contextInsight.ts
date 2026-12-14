@@ -32,6 +32,7 @@ export const ContextInsightGroup = Schema.Literals(["session", "setup", "unattri
 export type ContextInsightGroup = typeof ContextInsightGroup.Type;
 
 export const ContextInsightFidelity = Schema.Literals([
+  "measured",
   "reconstructed",
   "usage_only",
   "unsupported",

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -24,6 +25,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -31,7 +33,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
+import * as ServerConfig from "../config.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { claudeProjectSlug } from "../provider/ClaudeContextTranscript.ts";
+import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -150,6 +155,7 @@ function makeServiceLayer(input: {
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly settings?: ServerSettings;
   readonly workspaceRoot?: string;
+  readonly stateDir?: string;
   readonly onGetThreadRecords?: () => void;
 }) {
   const projectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2)({
@@ -182,6 +188,15 @@ function makeServiceLayer(input: {
       ),
   } as unknown as ProjectService.ProjectService["Service"]);
 
+  const serverConfigLayer =
+    input.stateDir !== undefined
+      ? Layer.succeed(ServerConfig.ServerConfig)({
+          stateDir: input.stateDir,
+        } as ServerConfig.ServerConfig["Service"])
+      : ServerConfig.layerTest(process.cwd(), { prefix: "t3-ctx-insight-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        );
+
   return ThreadContextInsightService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -189,6 +204,8 @@ function makeServiceLayer(input: {
         providerRegistryLayer,
         settingsLayer,
         projectServiceLayer,
+        serverConfigLayer,
+        NodeCrypto.layerDigest,
         NodeServices.layer,
       ),
     ),
@@ -1032,5 +1049,459 @@ describe("ThreadContextInsightService", () => {
           fakeBase64.slice(0, 64),
         );
       }),
+  );
+
+  it.effect(
+    "omits app_owned subagent prompt from estimation while keeping provider_native subagent prompt",
+    () =>
+      Effect.gen(function* () {
+        const ptId = ProviderThreadId.make("pt-sub");
+        const runId = RunId.make("run-sub");
+        const attemptId = RunAttemptId.make("att-sub");
+        const turnId = ProviderTurnId.make("turn-sub");
+        const hugePrompt = "P".repeat(4_000);
+
+        const records: FixtureRecords = {
+          thread: makeThread({ activeProviderThreadId: ptId }),
+          providerThreads: [makeProviderThread({ id: ptId })],
+          providerTurns: [
+            {
+              id: turnId,
+              providerThreadId: ptId,
+              nodeId: NODE_ID,
+              runAttemptId: attemptId,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: T0,
+              completedAt: T1,
+              tokenUsage: {
+                usedTokens: 20_000,
+                maxTokens: 200_000,
+                inputTokens: 19_000,
+                cachedInputTokens: 0,
+                updatedAt: DateTime.formatIso(T1),
+              },
+            },
+          ],
+          messages: [],
+          runs: [
+            {
+              id: runId,
+              threadId: THREAD_ID,
+              ordinal: 1,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+              providerThreadId: ptId,
+              userMessageId: MessageId.make("msg-sub"),
+              rootNodeId: NODE_ID,
+              activeAttemptId: attemptId,
+              status: "completed",
+              requestedAt: T0,
+              startedAt: T0,
+              completedAt: T1,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          attempts: [
+            {
+              id: attemptId,
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId: NODE_ID,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId: ptId,
+              providerTurnId: turnId,
+              reason: "initial",
+              status: "completed",
+              startedAt: T0,
+              completedAt: T1,
+            },
+          ],
+          turnItems: [
+            {
+              id: TurnItemId.make("sub-app"),
+              threadId: THREAD_ID,
+              runId,
+              nodeId: NODE_ID,
+              providerThreadId: ptId,
+              providerTurnId: turnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: "App subagent",
+              startedAt: T0,
+              completedAt: T1,
+              updatedAt: T1,
+              type: "subagent",
+              subagentId: NodeId.make("sub-app"),
+              origin: "app_owned",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              childThreadId: null,
+              prompt: hugePrompt,
+              result: "Short result",
+            },
+            {
+              id: TurnItemId.make("sub-native"),
+              threadId: THREAD_ID,
+              runId,
+              nodeId: NODE_ID,
+              providerThreadId: ptId,
+              providerTurnId: turnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "completed",
+              title: "Native subagent",
+              startedAt: T0,
+              completedAt: T1,
+              updatedAt: T1,
+              type: "subagent",
+              subagentId: NodeId.make("sub-native"),
+              origin: "provider_native",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              childThreadId: null,
+              prompt: hugePrompt,
+              result: "Short result",
+            },
+          ],
+        };
+
+        const service = yield* ThreadContextInsightService.ThreadContextInsightService.pipe(
+          Effect.provide(makeServiceLayer({ records })),
+        );
+        const appPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "item:sub-app",
+        });
+        const nativePart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "item:sub-native",
+        });
+
+        expect(appPart.sections?.map((s) => s.id)).toEqual(["output"]);
+        expect(appPart.estTokens).toBeLessThan(20);
+        expect(nativePart.sections?.map((s) => s.id)).toEqual(["input", "output"]);
+        expect(nativePart.estTokens).toBeGreaterThan(1_000);
+      }),
+  );
+
+  it.effect(
+    "serves measured Antigravity insight from native transcript_full.jsonl and falls back to reconstructed when absent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const digest = yield* Digest.Digest;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ctx-agy-state-" });
+        const instanceId = ProviderInstanceId.make("antigravity");
+        const nativeId = "agy-measured-session-1";
+        const ptId = ProviderThreadId.make("pt-agy-m");
+        const runId = RunId.make("run-agy-m");
+        const attemptId = RunAttemptId.make("att-agy-m");
+        const turnId = ProviderTurnId.make("turn-agy-m");
+
+        const records: FixtureRecords = {
+          thread: makeThread({
+            providerInstanceId: instanceId,
+            activeProviderThreadId: ptId,
+            modelSelection: { instanceId, model: "gemini-4-neon" },
+          }),
+          providerThreads: [
+            makeProviderThread({
+              id: ptId,
+              driver: ProviderDriverKind.make("antigravity"),
+              providerInstanceId: instanceId,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("antigravity"),
+                nativeId,
+                strength: "strong",
+              },
+              contextUsage: {
+                usedTokens: 25_000,
+                maxTokens: 1_048_576,
+              },
+            }),
+          ],
+          providerTurns: [
+            {
+              id: turnId,
+              providerThreadId: ptId,
+              nodeId: NODE_ID,
+              runAttemptId: attemptId,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: T0,
+              completedAt: T1,
+              tokenUsage: {
+                usedTokens: 25_000,
+                maxTokens: 1_048_576,
+                inputTokens: 24_500,
+                cachedInputTokens: 20_000,
+                updatedAt: DateTime.formatIso(T1),
+              },
+            },
+          ],
+          turnItems: [],
+          messages: [],
+          runs: [
+            {
+              id: runId,
+              threadId: THREAD_ID,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "gemini-4-neon" },
+              providerThreadId: ptId,
+              userMessageId: MessageId.make("msg-agy-m"),
+              rootNodeId: NODE_ID,
+              activeAttemptId: attemptId,
+              status: "completed",
+              requestedAt: T0,
+              startedAt: T0,
+              completedAt: T1,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          attempts: [
+            {
+              id: attemptId,
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId: NODE_ID,
+              providerInstanceId: instanceId,
+              providerThreadId: ptId,
+              providerTurnId: turnId,
+              reason: "initial",
+              status: "completed",
+              startedAt: T0,
+              completedAt: T1,
+            },
+          ],
+        };
+
+        const service = yield* ThreadContextInsightService.ThreadContextInsightService.pipe(
+          Effect.provide(
+            makeServiceLayer({
+              records,
+              providers: [makeServerProvider("antigravity", "antigravity")],
+              stateDir,
+            }),
+          ),
+        );
+
+        // Before transcript exists, service falls back to reconstructed estimation path.
+        const fallback = yield* service.getThreadContextInsight({ threadId: THREAD_ID });
+        expect(fallback.fidelity).toBe("reconstructed");
+        expect(fallback.window.measuredTokens).toBe(25_000);
+
+        // Seed transcript_full.jsonl at the resolved provider profile path.
+        const dirs = yield* resolveAntigravityInstanceDirectories(stateDir, instanceId).pipe(
+          Effect.provideService(Digest.Digest, digest),
+          Effect.provideService(Path.Path, path),
+        );
+        const logFile = path.join(
+          dirs.profile,
+          "antigravity-acp",
+          "brain",
+          nativeId,
+          ".system_generated",
+          "logs",
+          "transcript_full.jsonl",
+        );
+        yield* fs.makeDirectory(path.dirname(logFile), { recursive: true });
+        yield* fs.writeFileString(
+          logFile,
+          `${[
+            {
+              step_index: 0,
+              type: "USER_INPUT",
+              status: "DONE",
+              created_at: "2026-12-14T08:00:00Z",
+              content: "Inspect the server",
+            },
+            {
+              step_index: 1,
+              type: "PLANNER_RESPONSE",
+              status: "DONE",
+              created_at: "2026-12-14T08:00:05Z",
+              model: "gemini-4-neon",
+              input_tokens: 15_000,
+              cache_read_tokens: 0,
+              output_tokens: 600,
+              tool_calls: [{ name: "read_file", args: { Path: "/repo/server.ts" } }],
+            },
+            {
+              step_index: 2,
+              type: "GENERIC",
+              status: "DONE",
+              created_at: "2026-12-14T08:00:06Z",
+              content: "Created At: 2026-12-14T08:00:06Z\nconst server = true;\n".repeat(100),
+            },
+            {
+              step_index: 3,
+              type: "PLANNER_RESPONSE",
+              status: "DONE",
+              created_at: "2026-12-14T08:00:10Z",
+              model: "gemini-4-neon",
+              input_tokens: 4_000,
+              cache_read_tokens: 15_000,
+              output_tokens: 400,
+              content: "Looks good.",
+            },
+          ]
+            .map((line) => JSON.stringify(line))
+            .join("\n")}\n`,
+        );
+
+        const measured = yield* service.getThreadContextInsight({ threadId: THREAD_ID });
+        expect(measured.fidelity).toBe("measured");
+        expect(measured.window.measuredTokens).toBe(19_400);
+        expect(measured.window.maxTokens).toBe(1_048_576);
+        expect(measured.reconcile.unattributedTokens).toBe(0);
+        expect(measured.steps).toHaveLength(1);
+        expect(measured.buckets.some((bucket) => bucket.id === "files")).toBe(true);
+        expect(measured.buckets.some((bucket) => bucket.id === "reasoning")).toBe(true);
+
+        const readPart = yield* service.getThreadContextPart({
+          threadId: THREAD_ID,
+          partId: "step:1:tool:0:in",
+        });
+        expect(readPart.cat).toBe("files");
+        expect(readPart.sections?.map((s) => s.id)).toEqual(["input", "output"]);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest))),
+  );
+
+  it.effect(
+    "dispatches Claude and Codex measured transcripts by driver and falls back to reconstructed when missing",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ctx-dispatch-" });
+        const claudeHome = path.join(root, "claude-home");
+        const codexHome = path.join(root, "codex-home");
+        const workspaceRoot = path.join(root, "workspace");
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+
+        const checkDriver = (input: {
+          readonly driver: "claudeAgent" | "codex";
+          readonly nativeId: string;
+          readonly model: string;
+          readonly homePath: string;
+          readonly logPath: string;
+          readonly logContent: string;
+          readonly expectedTokens: number;
+        }) =>
+          Effect.gen(function* () {
+            const instanceId = ProviderInstanceId.make(input.driver);
+            const ptId = ProviderThreadId.make(`pt-${input.driver}`);
+            const records: FixtureRecords = {
+              thread: makeThread({
+                providerInstanceId: instanceId,
+                activeProviderThreadId: ptId,
+                modelSelection: { instanceId, model: input.model },
+              }),
+              providerThreads: [
+                makeProviderThread({
+                  id: ptId,
+                  driver: ProviderDriverKind.make(input.driver),
+                  providerInstanceId: instanceId,
+                  nativeThreadRef: {
+                    driver: ProviderDriverKind.make(input.driver),
+                    nativeId: input.nativeId,
+                    strength: "strong",
+                  },
+                  contextUsage: { usedTokens: input.expectedTokens, maxTokens: 200_000 },
+                }),
+              ],
+              providerTurns: [],
+              turnItems: [],
+              messages: [],
+              runs: [],
+              attempts: [],
+            };
+            const settings: ServerSettings = {
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: {
+                ...DEFAULT_SERVER_SETTINGS.providerInstances,
+                [instanceId]: {
+                  driver: ProviderDriverKind.make(input.driver),
+                  config: { homePath: input.homePath },
+                },
+              },
+            };
+            const service = yield* ThreadContextInsightService.ThreadContextInsightService.pipe(
+              Effect.provide(
+                makeServiceLayer({
+                  records,
+                  providers: [makeServerProvider(input.driver, input.driver)],
+                  settings,
+                  workspaceRoot,
+                }),
+              ),
+            );
+            const fallback = yield* service.getThreadContextInsight({ threadId: THREAD_ID });
+            expect(fallback.fidelity).toBe("reconstructed");
+
+            yield* fs.makeDirectory(path.dirname(input.logPath), { recursive: true });
+            yield* fs.writeFileString(input.logPath, input.logContent);
+            const measured = yield* service.getThreadContextInsight({ threadId: THREAD_ID });
+            expect(measured.fidelity).toBe("measured");
+            expect(measured.window.measuredTokens).toBe(input.expectedTokens);
+            expect(measured.reconcile.unattributedTokens).toBe(0);
+          });
+
+        yield* checkDriver({
+          driver: "claudeAgent",
+          nativeId: "claude-dispatch-1",
+          model: "claude-opus-5-5",
+          homePath: claudeHome,
+          expectedTokens: 10_300,
+          logPath: path.join(
+            claudeHome,
+            "projects",
+            claudeProjectSlug(workspaceRoot),
+            "claude-dispatch-1.jsonl",
+          ),
+          logContent: `${JSON.stringify({
+            type: "assistant",
+            message: {
+              id: "msg_d1",
+              model: "claude-opus-5-5",
+              usage: { input_tokens: 10_000, output_tokens: 300 },
+              content: [{ type: "text", text: "OK" }],
+            },
+          })}\n`,
+        });
+
+        yield* checkDriver({
+          driver: "codex",
+          nativeId: "01a21158-c9a8-7df2-9151-750a822e8999",
+          model: "gpt-6.2-sol",
+          homePath: codexHome,
+          expectedTokens: 12_250,
+          logPath: path.join(
+            codexHome,
+            "sessions",
+            "2026",
+            "12",
+            "13",
+            "rollout-2026-12-13T10-00-00-01a21158-c9a8-7df2-9151-750a822e8999.jsonl",
+          ),
+          logContent: `${JSON.stringify({
+            type: "token_usage_record",
+            payload: {
+              response_id: "resp_d1",
+              usage: { input_tokens: 12_000, output_tokens: 250 },
+            },
+          })}\n`,
+        });
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest))),
   );
 });

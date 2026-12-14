@@ -3,6 +3,7 @@ import {
   type ContextInsightBucket,
   type ContextInsightBucketItem,
   type ContextInsightCategoryId,
+  type ContextInsightFidelity,
   type ContextInsightMediaSummary,
   type ContextInsightPartMedia,
   type ContextInsightPartPayload,
@@ -45,6 +46,7 @@ import { formatBytes } from "@t3tools/shared/formatBytes";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -52,10 +54,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
+import * as ServerConfig from "../config.ts";
 import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import { listExposedT3McpToolsForThread } from "../mcp/t3McpToolCatalog.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { buildCodexAdditionalContext } from "../provider/CodexDeveloperInstructions.ts";
+import { makeNativeContextTranscriptReader } from "../provider/NativeContextTranscript.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import { makeClaudeQueryOptions } from "./Adapters/ClaudeAdapterV2.ts";
@@ -933,7 +937,10 @@ function buildMessageParts(input: {
             title: item.title ?? "Subagent",
             meta: item.origin,
             sections: [
-              { id: "input", label: "Input", text: item.prompt },
+              // app_owned subagent prompts are already counted in delegate_task dynamic_tool input.
+              ...(item.origin === "app_owned"
+                ? []
+                : [{ id: "input" as const, label: "Input", text: item.prompt }]),
               ...(isFailure
                 ? [{ id: "error" as const, label: "Error", text: outputText }]
                 : [{ id: "output" as const, label: "Output", text: outputText }]),
@@ -1437,6 +1444,162 @@ function buildStepsAndWindow(input: {
   };
 }
 
+function resolveWindowLimits(
+  activeProviderThread: OrchestrationV2ProviderThread | null,
+  activeTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+): {
+  readonly maxTokens: number | null;
+  readonly compactionTrigger: number | null;
+  readonly latestUsageTimestamp: string | null;
+} {
+  let latestLiveUsage: OrchestrationV2ProviderTurn["tokenUsage"] | null = null;
+  for (const turn of activeTurns) {
+    if (
+      turn.tokenUsage !== undefined &&
+      (latestLiveUsage === null ||
+        Date.parse(turn.tokenUsage.updatedAt) >= Date.parse(latestLiveUsage.updatedAt))
+    ) {
+      latestLiveUsage = turn.tokenUsage;
+    }
+  }
+  const providerUsage = activeProviderThread?.contextUsage ?? null;
+  const providerUsageUpdatedAt =
+    providerUsage !== null && activeProviderThread !== null
+      ? DateTime.formatIso(activeProviderThread.updatedAt)
+      : null;
+  return {
+    maxTokens: positiveIntOrNull(latestLiveUsage?.maxTokens ?? providerUsage?.maxTokens),
+    compactionTrigger: positiveIntOrNull(
+      latestLiveUsage?.autoCompactThreshold ?? providerUsage?.autoCompactThreshold,
+    ),
+    latestUsageTimestamp: latestLiveUsage?.updatedAt ?? providerUsageUpdatedAt,
+  };
+}
+
+function finalizeInsightSnapshot(input: {
+  readonly threadId: OrchestrationV2GetThreadContextInsightInput["threadId"];
+  readonly cacheKey: string;
+  readonly fidelity: ContextInsightFidelity;
+  readonly updatedAt: string;
+  readonly window: ContextInsightWindow;
+  readonly steps: ReadonlyArray<ContextInsightStep>;
+  readonly allParts: ReadonlyArray<InternalPart>;
+  readonly codemodeInputTokens: number;
+  readonly codemodeTotalTokens: number;
+  readonly mediaTotalBytes: number;
+  readonly mediaImageCount: number;
+}): CachedInsightEntry {
+  const estTotal = input.allParts.reduce((sum, part) => sum + part.estTokens, 0);
+  const reconcile = computeReconcile(input.window.measuredTokens, estTotal);
+
+  const rawIndex: Array<ContextInsightRawIndexItem> = [];
+  const partsById = new Map<
+    string,
+    { readonly part: InternalPart; readonly offsetTokens: number }
+  >();
+  let offsetTokens = 0;
+  for (const [idx, part] of input.allParts.entries()) {
+    let sectionTokens: ContextInsightRawSectionTokens | undefined;
+    if (part.sections && part.sections.length > 0) {
+      const inputSec = part.sections.find((s) => s.id === "input");
+      const outputSec = part.sections.find((s) => s.id === "output");
+      const errorSec = part.sections.find((s) => s.id === "error");
+      sectionTokens = {
+        ...(inputSec === undefined ? {} : { input: inputSec.estTokens }),
+        ...(outputSec === undefined ? {} : { output: outputSec.estTokens }),
+        ...(errorSec === undefined ? {} : { error: errorSec.estTokens }),
+      };
+    }
+    rawIndex.push({
+      idx,
+      partId: part.partId,
+      slot: part.slot,
+      wire: part.wire,
+      role: part.role,
+      cat: part.cat,
+      title: part.title,
+      chars: part.chars,
+      estTokens: part.estTokens,
+      offsetTokens,
+      ...(part.meta === undefined ? {} : { meta: part.meta }),
+      hasSections: part.sections !== undefined && part.sections.length > 0,
+      ...(sectionTokens === undefined ? {} : { sectionTokens }),
+    });
+    partsById.set(part.partId, { part, offsetTokens });
+    offsetTokens += part.estTokens;
+  }
+
+  const grouped = new Map<ContextInsightCategoryId, Array<InternalPart>>();
+  for (const part of input.allParts) {
+    const list = grouped.get(part.cat) ?? [];
+    list.push(part);
+    grouped.set(part.cat, list);
+  }
+
+  const buckets: Array<ContextInsightBucket> = [];
+  for (const [cat, catParts] of grouped) {
+    const catEstTokens = catParts.reduce((sum, part) => sum + part.estTokens, 0);
+    const displayTokens = Math.round(catEstTokens * reconcile.scale);
+    const topItems: Array<ContextInsightBucketItem> = catParts
+      .toSorted((left, right) => right.estTokens - left.estTokens)
+      .slice(0, BUCKET_TOP_ITEMS_LIMIT)
+      .map((part) => ({
+        partId: part.partId,
+        title: part.title,
+        estTokens: part.estTokens,
+        displayTokens: Math.round(part.estTokens * reconcile.scale),
+        ...(part.meta === undefined ? {} : { meta: part.meta }),
+      }));
+    const meta =
+      cat === "codemode"
+        ? {
+            inputPct:
+              input.codemodeTotalTokens > 0
+                ? Math.round((input.codemodeInputTokens / input.codemodeTotalTokens) * 100)
+                : 0,
+          }
+        : cat === "media"
+          ? {
+              totalBytes: input.mediaTotalBytes,
+              imageCount: input.mediaImageCount,
+            }
+          : undefined;
+    buckets.push({
+      id: cat,
+      group: CONTEXT_CATEGORY_GROUP[cat],
+      estTokens: catEstTokens,
+      displayTokens,
+      count: catParts.length,
+      items: topItems,
+      ...(meta === undefined ? {} : { meta }),
+    });
+  }
+  buckets.sort((left, right) => right.displayTokens - left.displayTokens);
+
+  const mediaSummary: ContextInsightMediaSummary | undefined =
+    input.mediaImageCount > 0
+      ? {
+          count: input.mediaImageCount,
+          totalBytes: input.mediaTotalBytes,
+        }
+      : undefined;
+
+  const snapshot: ThreadContextInsightSnapshot = {
+    threadId: input.threadId,
+    supported: true,
+    fidelity: input.fidelity,
+    updatedAt: input.updatedAt,
+    window: input.window,
+    reconcile,
+    buckets,
+    ...(mediaSummary === undefined ? {} : { mediaSummary }),
+    steps: input.steps,
+    rawIndex,
+  };
+
+  return { cacheKey: input.cacheKey, snapshot, partsById };
+}
+
 function buildCacheKey(input: {
   readonly thread: OrchestrationV2AppThread;
   readonly modelSelection: OrchestrationV2AppThread["modelSelection"];
@@ -1448,6 +1611,7 @@ function buildCacheKey(input: {
   readonly settingsFingerprint: string;
   readonly skillsFingerprint: string;
   readonly instructionSourcesFingerprint: string;
+  readonly nativeTranscriptFingerprint: string;
   readonly hasForge: boolean;
 }): string {
   const latestTurnStamp = input.activeTurns.reduce((latest, turn) => {
@@ -1480,6 +1644,7 @@ function buildCacheKey(input: {
     input.settingsFingerprint,
     input.skillsFingerprint,
     input.instructionSourcesFingerprint,
+    input.nativeTranscriptFingerprint,
     String(input.hasForge),
   ].join("|");
 }
@@ -1590,10 +1755,13 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const serverSettings = yield* ServerSettingsService.ServerSettingsService;
   const projectService = yield* ProjectService.ProjectService;
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const digest = yield* Digest.Digest;
   const fileSystem = yield* FileSystem.FileSystem;
   const pathApi = yield* Path.Path;
 
   const cache = new Map<string, CachedInsightEntry>();
+  const nativeTranscriptReader = makeNativeContextTranscriptReader();
 
   const readCache = (threadId: string, cacheKey: string): CachedInsightEntry | undefined => {
     const existing = cache.get(threadId);
@@ -1748,6 +1916,37 @@ const make = Effect.gen(function* () {
       turnItems: records.turnItems,
     });
 
+    const rawNativeSessionId = activeProviderThread?.nativeThreadRef?.nativeId;
+    const nativeSessionId =
+      typeof rawNativeSessionId === "string" && rawNativeSessionId.length > 0
+        ? rawNativeSessionId
+        : null;
+    const nativeCreatedAtMs =
+      activeProviderThread !== null
+        ? DateTime.toEpochMillis(activeProviderThread.createdAt)
+        : DateTime.toEpochMillis(records.thread.createdAt);
+    const nativeTranscript =
+      nativeSessionId === null
+        ? undefined
+        : yield* nativeTranscriptReader
+            .resolve({
+              driver,
+              providerInstanceId: effectiveProviderInstanceId,
+              sessionId: nativeSessionId,
+              cwd: threadCwd,
+              createdAtMs: nativeCreatedAtMs,
+              settings,
+              stateDir,
+            })
+            .pipe(
+              Effect.provideService(Digest.Digest, digest),
+              Effect.provideService(Path.Path, pathApi),
+            );
+    const nativeTranscriptFingerprint =
+      nativeTranscript === undefined
+        ? ""
+        : `${nativeTranscript.fingerprint.path}:${nativeTranscript.fingerprint.size}:${nativeTranscript.fingerprint.mtimeMs}:${nativeTranscript.fingerprint.ino}`;
+
     const cacheKey = buildCacheKey({
       thread: records.thread,
       modelSelection: effectiveModelSelection,
@@ -1759,10 +1958,51 @@ const make = Effect.gen(function* () {
       settingsFingerprint,
       skillsFingerprint,
       instructionSourcesFingerprint,
+      nativeTranscriptFingerprint,
       hasForge,
     });
     const cached = readCache(threadId, cacheKey);
     if (cached !== undefined) return cached;
+
+    if (nativeTranscript !== undefined) {
+      const measured = yield* nativeTranscriptReader.read(nativeTranscript);
+      if (measured !== undefined) {
+        const limits = resolveWindowLimits(activeProviderThread, sliced.activeTurns);
+        const measuredWindow: ContextInsightWindow = {
+          measuredTokens: measured.measuredTokens,
+          maxTokens: limits.maxTokens,
+          compactionTrigger: limits.compactionTrigger,
+          overLimit: limits.maxTokens !== null && measured.measuredTokens > limits.maxTokens,
+          inputTokens: measured.inputTokens,
+          cacheRead: measured.cacheRead,
+          cacheWrite: measured.cacheWrite,
+          lastCachePct: measured.lastCachePct,
+          sessionCachePct: measured.sessionCachePct,
+          cacheStepCount: measured.cacheStepCount,
+          cacheMissCount: measured.cacheMissCount,
+          hasCacheMetrics: measured.hasCacheMetrics,
+          hasCompactionBoundary: measured.hasCompactionBoundary,
+        };
+        const measuredEntry = finalizeInsightSnapshot({
+          threadId,
+          cacheKey,
+          fidelity: "measured",
+          updatedAt:
+            measured.latestTimestamp ??
+            limits.latestUsageTimestamp ??
+            DateTime.formatIso(records.thread.updatedAt),
+          window: measuredWindow,
+          steps: measured.steps,
+          allParts: measured.parts,
+          codemodeInputTokens: measured.codemodeInputTokens,
+          codemodeTotalTokens: measured.codemodeTotalTokens,
+          mediaTotalBytes: measured.mediaTotalBytes,
+          mediaImageCount: measured.mediaImageCount,
+        });
+        writeCache(threadId, measuredEntry);
+        return measuredEntry;
+      }
+    }
 
     const systemParts: Array<InternalPart> = [];
 
@@ -1987,122 +2227,19 @@ const make = Effect.gen(function* () {
       hasCompactionBoundary: sliced.hasCompactionBoundary,
     });
 
-    const estTotal = allParts.reduce((sum, part) => sum + part.estTokens, 0);
-    const reconcile = computeReconcile(window.measuredTokens, estTotal);
-
-    // Build wire-order rawIndex + part lookup map.
-    const rawIndex: Array<ContextInsightRawIndexItem> = [];
-    const partsById = new Map<
-      string,
-      { readonly part: InternalPart; readonly offsetTokens: number }
-    >();
-    let offsetTokens = 0;
-    for (const [idx, part] of allParts.entries()) {
-      let sectionTokens: ContextInsightRawSectionTokens | undefined;
-      if (part.sections && part.sections.length > 0) {
-        const inputSec = part.sections.find((s) => s.id === "input");
-        const outputSec = part.sections.find((s) => s.id === "output");
-        const errorSec = part.sections.find((s) => s.id === "error");
-        sectionTokens = {
-          ...(inputSec === undefined ? {} : { input: inputSec.estTokens }),
-          ...(outputSec === undefined ? {} : { output: outputSec.estTokens }),
-          ...(errorSec === undefined ? {} : { error: errorSec.estTokens }),
-        };
-      }
-      rawIndex.push({
-        idx,
-        partId: part.partId,
-        slot: part.slot,
-        wire: part.wire,
-        role: part.role,
-        cat: part.cat,
-        title: part.title,
-        chars: part.chars,
-        estTokens: part.estTokens,
-        offsetTokens,
-        ...(part.meta === undefined ? {} : { meta: part.meta }),
-        hasSections: part.sections !== undefined && part.sections.length > 0,
-        ...(sectionTokens === undefined ? {} : { sectionTokens }),
-      });
-      partsById.set(part.partId, { part, offsetTokens });
-      offsetTokens += part.estTokens;
-    }
-
-    // Group into category buckets (Top 20 items by estTokens descending).
-    const grouped = new Map<ContextInsightCategoryId, Array<InternalPart>>();
-    for (const part of allParts) {
-      const list = grouped.get(part.cat) ?? [];
-      list.push(part);
-      grouped.set(part.cat, list);
-    }
-
-    const buckets: Array<ContextInsightBucket> = [];
-    for (const [cat, catParts] of grouped) {
-      const catEstTokens = catParts.reduce((sum, part) => sum + part.estTokens, 0);
-      const displayTokens = Math.round(catEstTokens * reconcile.scale);
-      const topItems: Array<ContextInsightBucketItem> = catParts
-        .toSorted((left, right) => right.estTokens - left.estTokens)
-        .slice(0, BUCKET_TOP_ITEMS_LIMIT)
-        .map((part) => ({
-          partId: part.partId,
-          title: part.title,
-          estTokens: part.estTokens,
-          displayTokens: Math.round(part.estTokens * reconcile.scale),
-          ...(part.meta === undefined ? {} : { meta: part.meta }),
-        }));
-      const meta =
-        cat === "codemode"
-          ? {
-              inputPct:
-                sessionData.codemodeTotalTokens > 0
-                  ? Math.round(
-                      (sessionData.codemodeInputTokens / sessionData.codemodeTotalTokens) * 100,
-                    )
-                  : 0,
-            }
-          : cat === "media"
-            ? {
-                totalBytes: sessionData.mediaTotalBytes,
-                imageCount: sessionData.mediaImageCount,
-              }
-            : undefined;
-      buckets.push({
-        id: cat,
-        group: CONTEXT_CATEGORY_GROUP[cat],
-        estTokens: catEstTokens,
-        displayTokens,
-        count: catParts.length,
-        items: topItems,
-        ...(meta === undefined ? {} : { meta }),
-      });
-    }
-    buckets.sort((left, right) => right.displayTokens - left.displayTokens);
-
-    const mediaSummary: ContextInsightMediaSummary | undefined =
-      sessionData.mediaImageCount > 0
-        ? {
-            count: sessionData.mediaImageCount,
-            totalBytes: sessionData.mediaTotalBytes,
-          }
-        : undefined;
-
-    const updatedAt = latestUsageTimestamp ?? DateTime.formatIso(records.thread.updatedAt);
-    const fidelity = allParts.length > 0 ? "reconstructed" : "usage_only";
-
-    const snapshot: ThreadContextInsightSnapshot = {
+    const entry = finalizeInsightSnapshot({
       threadId,
-      supported: true,
-      fidelity,
-      updatedAt,
+      cacheKey,
+      fidelity: allParts.length > 0 ? "reconstructed" : "usage_only",
+      updatedAt: latestUsageTimestamp ?? DateTime.formatIso(records.thread.updatedAt),
       window,
-      reconcile,
-      buckets,
-      ...(mediaSummary === undefined ? {} : { mediaSummary }),
       steps,
-      rawIndex,
-    };
-
-    const entry: CachedInsightEntry = { cacheKey, snapshot, partsById };
+      allParts,
+      codemodeInputTokens: sessionData.codemodeInputTokens,
+      codemodeTotalTokens: sessionData.codemodeTotalTokens,
+      mediaTotalBytes: sessionData.mediaTotalBytes,
+      mediaImageCount: sessionData.mediaImageCount,
+    });
     writeCache(threadId, entry);
     return entry;
   });
