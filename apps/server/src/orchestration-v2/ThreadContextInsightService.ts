@@ -65,7 +65,7 @@ import { buildCodexAdditionalContext } from "../provider/CodexDeveloperInstructi
 import { makeNativeContextTranscriptReader } from "../provider/NativeContextTranscript.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
-import { makeClaudeQueryOptions } from "./Adapters/ClaudeAdapterV2.ts";
+import { makeClaudeQueryOptions } from "./Adapters/ClaudeAdapter.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
