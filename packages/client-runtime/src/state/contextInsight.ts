@@ -1,10 +1,10 @@
-import {
-  ORCHESTRATION_V2_WS_METHODS,
-  type ContextInsightRawIndexItem,
-  type ContextInsightRawSlot,
-  type ContextInsightWindow,
-} from "@t3tools/contracts";
-import type { Atom } from "effect/reactivity";
+import type {
+  ContextInsightRawIndexItem,
+  ContextInsightRawSlot,
+  ContextInsightWindow,
+} from "@t3tools/contracts/contextInsight";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import type * as Atom from "effect/reactivity/Atom";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";

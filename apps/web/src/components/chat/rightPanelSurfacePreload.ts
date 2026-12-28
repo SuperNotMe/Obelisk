@@ -24,7 +24,7 @@ export const preloadThreadPullRequestsPanel = ThreadPullRequestsPanel.preload;
 export const ContextInsightPanel = lazyPanel(async () => ({
   default: (await import("../context/ContextInsightPanel")).ContextInsightPanel,
 }));
-export const preloadContextInsightPanel = ContextInsightPanel.preload;
+const preloadContextInsightPanel = ContextInsightPanel.preload;
 
 export function preloadRightPanelSurface(kind: RightPanelSurface["kind"]): void {
   switch (kind) {

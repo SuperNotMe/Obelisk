@@ -1,4 +1,4 @@
-import type { ContextInsightCategoryId } from "@t3tools/contracts";
+import type { ContextInsightCategoryId } from "@t3tools/contracts/contextInsight";
 
 export interface Rgba {
   readonly r: number;

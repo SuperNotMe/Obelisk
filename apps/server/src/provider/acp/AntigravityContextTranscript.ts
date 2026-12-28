@@ -1,4 +1,4 @@
-import type { ContextInsightCategoryId } from "@t3tools/contracts";
+import type { ContextInsightCategoryId } from "@t3tools/contracts/contextInsight";
 import { estimateContextTokens } from "@t3tools/shared/contextInsight";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

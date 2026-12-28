@@ -2,7 +2,10 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import type { ContextInsightCategoryId, ContextInsightRawSlot } from "@t3tools/contracts";
+import type {
+  ContextInsightCategoryId,
+  ContextInsightRawSlot,
+} from "@t3tools/contracts/contextInsight";
 import {
   estimateContextTokens,
   type MeasuredContextHiddenOutputRetention,

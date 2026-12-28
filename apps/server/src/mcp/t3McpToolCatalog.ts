@@ -1,6 +1,8 @@
-import type { AgentFeedbackMode, ProviderDriverKind } from "@t3tools/contracts";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 import { CODEX_DIRECT_ONLY_T3_TOOL_SET } from "@t3tools/provider-core/server/mcpSession";
-import { McpSchema, Tool } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
 import * as Context from "effect/Context";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";

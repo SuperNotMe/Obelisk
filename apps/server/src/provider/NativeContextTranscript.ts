@@ -1,11 +1,9 @@
-import {
-  ClaudeSettings,
-  CodexSettings,
-  type ProviderDriverKind,
-  type ProviderInstanceConfig,
-  type ProviderInstanceId,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import type {
+  ProviderDriverKind,
+  ProviderInstanceConfig,
+  ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import { ClaudeSettings, CodexSettings, type ServerSettings } from "@t3tools/contracts/settings";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Digest from "effect/crypto/Digest";

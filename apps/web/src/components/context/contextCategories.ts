@@ -1,4 +1,7 @@
-import type { ContextInsightBucket, ContextInsightCategoryId } from "@t3tools/contracts";
+import type {
+  ContextInsightBucket,
+  ContextInsightCategoryId,
+} from "@t3tools/contracts/contextInsight";
 import { msg } from "gt-react";
 import {
   Archive,

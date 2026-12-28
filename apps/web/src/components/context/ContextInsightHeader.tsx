@@ -1,4 +1,4 @@
-import type { ThreadContextInsightSnapshot } from "@t3tools/contracts";
+import type { ThreadContextInsightSnapshot } from "@t3tools/contracts/contextInsight";
 import { fmtTok } from "@t3tools/client-runtime/state/context-insight";
 import { part, plural, useGT } from "gt-react";
 import { Download } from "lucide-react";

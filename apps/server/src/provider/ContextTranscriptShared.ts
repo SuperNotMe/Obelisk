@@ -8,7 +8,7 @@ import type {
   ContextInsightPartMedia,
   ContextInsightRawSlot,
   ContextInsightStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/contextInsight";
 import {
   attributeMeasuredContext,
   type MeasuredContextAttribution,

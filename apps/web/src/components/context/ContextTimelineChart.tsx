@@ -2,7 +2,7 @@ import type {
   ContextInsightCategoryId,
   ContextInsightStep,
   ThreadContextInsightSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/contextInsight";
 import { fmtTok } from "@t3tools/client-runtime/state/context-insight";
 import { useGT } from "gt-react";
 import { useId, type ReactNode } from "react";

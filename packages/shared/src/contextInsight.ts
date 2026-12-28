@@ -2,7 +2,7 @@ import type {
   ContextInsightCategoryId,
   ContextInsightGroup,
   ContextInsightReconcile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/contextInsight";
 
 export const SESSION_CONTEXT_CATEGORIES = [
   "compaction",

@@ -1,5 +1,6 @@
+import { mcpServerTransportSummary } from "@t3tools/contracts/agentTools";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import {
-  type ChatAttachment,
   type ContextInsightBucket,
   type ContextInsightBucketItem,
   type ContextInsightCategoryId,
@@ -13,23 +14,23 @@ import {
   type ContextInsightRawSlot,
   type ContextInsightStep,
   type ContextInsightWindow,
-  DEFAULT_SERVER_SETTINGS,
-  mcpServerTransportSummary,
-  type OrchestrationV2AppThread,
   OrchestrationV2ContextInsightError,
-  type OrchestrationV2ConversationMessage,
   type OrchestrationV2GetThreadContextInsightInput,
   type OrchestrationV2GetThreadContextPartInput,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2Run,
-  type OrchestrationV2RunAttempt,
-  type OrchestrationV2TurnItem,
-  type ProviderDriverKind,
-  type ServerProvider,
-  type ServerSettings,
   type ThreadContextInsightSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/contextInsight";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2Run,
+  OrchestrationV2RunAttempt,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import { t3AcpPromptWithInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   buildRuntimeInstructions,

@@ -1,4 +1,5 @@
-import type { ScopedThreadRef, ThreadContextInsightSnapshot } from "@t3tools/contracts";
+import type { ThreadContextInsightSnapshot } from "@t3tools/contracts/contextInsight";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useGT } from "gt-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 

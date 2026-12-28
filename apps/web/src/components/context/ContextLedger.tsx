@@ -1,4 +1,7 @@
-import type { ContextInsightBucket, ThreadContextInsightSnapshot } from "@t3tools/contracts";
+import type {
+  ContextInsightBucket,
+  ThreadContextInsightSnapshot,
+} from "@t3tools/contracts/contextInsight";
 import { fmtBytes, fmtPct, fmtTok } from "@t3tools/client-runtime/state/context-insight";
 import { part, plural, useGT, useMessages } from "gt-react";
 import { ChevronRight } from "lucide-react";

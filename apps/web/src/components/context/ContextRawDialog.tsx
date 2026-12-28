@@ -1,12 +1,11 @@
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   ContextInsightPartMedia,
   ContextInsightRawIndexItem,
   ContextInsightRawSlot,
-  EnvironmentId,
   ThreadContextInsightSnapshot,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/contextInsight";
 import {
   buildWireTapeSegments,
   fmtBytes,

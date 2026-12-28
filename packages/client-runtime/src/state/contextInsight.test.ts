@@ -1,4 +1,4 @@
-import type { ContextInsightRawIndexItem } from "@t3tools/contracts";
+import type { ContextInsightRawIndexItem } from "@t3tools/contracts/contextInsight";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

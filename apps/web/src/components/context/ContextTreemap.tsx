@@ -1,4 +1,7 @@
-import type { ContextInsightCategoryId, ThreadContextInsightSnapshot } from "@t3tools/contracts";
+import type {
+  ContextInsightCategoryId,
+  ThreadContextInsightSnapshot,
+} from "@t3tools/contracts/contextInsight";
 import {
   fmtPct,
   fmtTok,

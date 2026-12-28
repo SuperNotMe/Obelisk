@@ -2,7 +2,7 @@ import type {
   ContextInsightBucket,
   ContextInsightCategoryId,
   ThreadContextInsightSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/contextInsight";
 import { resolveCompactionTrigger } from "@t3tools/client-runtime/state/context-insight";
 import {
   SESSION_CONTEXT_CATEGORIES,
