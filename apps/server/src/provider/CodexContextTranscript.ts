@@ -908,8 +908,12 @@ function buildMeasuredContextFromCodexRecords(
       ? "tool_loop"
       : "full";
 
+  const hasBaseInstructionsInActiveWindow =
+    latestBaseInstructions !== undefined &&
+    hasMatchingBaseInstructionsInActiveWindow(entries, latestBaseInstructions);
+
   const baselineSetupParts: ReadonlyArray<MeasuredTranscriptPart> =
-    latestBaseInstructions === undefined
+    latestBaseInstructions === undefined || hasBaseInstructionsInActiveWindow
       ? []
       : [
           {
@@ -933,6 +937,33 @@ function buildMeasuredContextFromCodexRecords(
     hiddenOutputRetention: retention,
     ...(baselineSetupParts.length > 0 ? { baselineSetupParts } : {}),
   });
+}
+
+function hasMatchingBaseInstructionsInActiveWindow(
+  entries: ReadonlyArray<TranscriptEntryDescriptor>,
+  baseInstructions: {
+    readonly textPreview: string;
+    readonly chars: number;
+  },
+): boolean {
+  let windowStart = 0;
+  for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
+    if (entries[idx]?.isCompaction === true) {
+      windowStart = idx + 1;
+      break;
+    }
+  }
+  for (let idx = windowStart; idx < entries.length; idx += 1) {
+    const entry = entries[idx]!;
+    if (
+      entry.wire === "system.prompt" &&
+      entry.chars === baseInstructions.chars &&
+      entry.previewText === baseInstructions.textPreview
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function matchesCodexRolloutFile(fileName: string, threadId: string): boolean {

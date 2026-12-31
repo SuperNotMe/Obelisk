@@ -379,4 +379,191 @@ describe("CodexContextTranscript", () => {
       expect(yield* reader.read({ codexHome, threadId: "../outside" })).toBeUndefined();
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "omits session_meta base_instructions from baselineSetupParts when the active window already contains the identical developer prompt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-dedup-" });
+        const dayDir = path.join(codexHome, "sessions", "2026", "12", "31");
+        yield* fs.makeDirectory(dayDir, { recursive: true });
+
+        const baseInstructions = "You are Codex, an agent based on GPT-6.\n\n# Personality\nClear.";
+        const threadId = "01a2cb6b-0ba7-7ac3-b4e7-ed0725e8715f";
+        const filePath = path.join(dayDir, `rollout-2026-12-31T01-25-19-${threadId}.jsonl`);
+        const initialLines = [
+          {
+            type: "session_meta",
+            timestamp: "2026-12-31T09:25:19Z",
+            payload: { base_instructions: { text: baseInstructions } },
+          },
+          {
+            type: "turn_context",
+            timestamp: "2026-12-31T09:25:19Z",
+            payload: { model: "gpt-6.3-astra" },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "developer",
+              content: [{ type: "input_text", text: baseInstructions }],
+            },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: "Review P1 fixes" }],
+            },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Done." }],
+            },
+          },
+          {
+            type: "event_msg",
+            timestamp: "2026-12-31T09:25:30Z",
+            payload: {
+              type: "token_count",
+              info: {
+                last_token_usage: {
+                  input_tokens: 10_000,
+                  cached_input_tokens: 0,
+                  output_tokens: 50,
+                },
+                total_token_usage: { input_tokens: 10_000, output_tokens: 50 },
+              },
+            },
+          },
+        ];
+
+        yield* fs.writeFileString(
+          filePath,
+          `${initialLines.map((line) => JSON.stringify(line)).join("\n")}\n`,
+        );
+
+        const reader = makeCodexContextTranscriptReader();
+        const createdAtMs = Date.parse("2026-12-31T09:25:19Z");
+        const beforeCompaction = yield* reader.read({ codexHome, threadId, createdAtMs });
+        expect(beforeCompaction).toBeDefined();
+        expect(beforeCompaction!.baselineSetupParts).toBeUndefined();
+        expect(
+          beforeCompaction!.parts.filter((part) => part.wire === "system.prompt"),
+        ).toHaveLength(1);
+
+        // After compaction without re-injecting base_instructions into replacement_history,
+        // session_meta fallback is retained.
+        const compactedWithoutBase = `${[
+          {
+            type: "compacted",
+            timestamp: "2026-12-31T09:26:00Z",
+            payload: { message: "Compacted summary.", replacement_history: [] },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: "Continue" }],
+            },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Continuing." }],
+            },
+          },
+          {
+            type: "event_msg",
+            timestamp: "2026-12-31T09:26:10Z",
+            payload: {
+              type: "token_count",
+              info: {
+                last_token_usage: {
+                  input_tokens: 6_000,
+                  cached_input_tokens: 0,
+                  output_tokens: 40,
+                },
+                total_token_usage: { input_tokens: 16_000, output_tokens: 90 },
+              },
+            },
+          },
+        ]
+          .map((line) => JSON.stringify(line))
+          .join("\n")}\n`;
+        yield* fs.writeFileString(filePath, compactedWithoutBase, { flag: "a" });
+
+        const afterCompactionWithoutBase = yield* reader.read({ codexHome, threadId, createdAtMs });
+        expect(afterCompactionWithoutBase?.baselineSetupParts).toHaveLength(1);
+        expect(afterCompactionWithoutBase?.baselineSetupParts?.[0]?.partId).toBe(
+          "codex:base_instructions",
+        );
+
+        // After compaction that DOES re-inject the identical developer base prompt,
+        // session_meta fallback is omitted again.
+        const compactedWithBase = `${[
+          {
+            type: "compacted",
+            timestamp: "2026-12-31T09:27:00Z",
+            payload: {
+              message: "",
+              replacement_history: [
+                {
+                  type: "message",
+                  role: "developer",
+                  content: [{ type: "input_text", text: baseInstructions }],
+                },
+              ],
+            },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: "Final check" }],
+            },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "All clear." }],
+            },
+          },
+          {
+            type: "event_msg",
+            timestamp: "2026-12-31T09:27:10Z",
+            payload: {
+              type: "token_count",
+              info: {
+                last_token_usage: {
+                  input_tokens: 7_000,
+                  cached_input_tokens: 0,
+                  output_tokens: 30,
+                },
+                total_token_usage: { input_tokens: 23_000, output_tokens: 120 },
+              },
+            },
+          },
+        ]
+          .map((line) => JSON.stringify(line))
+          .join("\n")}\n`;
+        yield* fs.writeFileString(filePath, compactedWithBase, { flag: "a" });
+
+        const afterCompactionWithBase = yield* reader.read({ codexHome, threadId, createdAtMs });
+        expect(afterCompactionWithBase?.baselineSetupParts).toBeUndefined();
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
